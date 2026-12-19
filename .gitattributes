@@ -1,0 +1,2 @@
+# Applied with git apply to upstream files stored with CRLF: keep the bytes as they are.
+*.patch -text

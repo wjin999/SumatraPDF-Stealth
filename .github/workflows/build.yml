@@ -1,0 +1,115 @@
+name: Build
+
+# Builds SumatraPDF with stealth.patch applied, runs the stealth mode end-to-end test on the
+# Windows desktop of the runner, and keeps the built SumatraPDF.exe as an artifact.
+#
+# Releasing: push a tag v<version> matching VERSION, or run this workflow from the Actions tab with
+# "release" ticked. Once the tests pass, the build becomes the GitHub release v<version>, with notes
+# from .github/release-notes/v<version>.md.
+on:
+  push:
+    branches:
+      - '**'
+    tags:
+      - 'v*'
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Publish the tested build as the release of the version in VERSION
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build SumatraPDF with the stealth patch
+        shell: pwsh
+        run: ./build.ps1 -WorkDir "$env:RUNNER_TEMP\stealth"
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Install test dependencies
+        working-directory: tools
+        run: npm install --no-save --no-package-lock koffi@3.3.3
+
+      - name: Stealth mode test
+        working-directory: tools
+        shell: pwsh
+        run: node test-stealth.cjs "$env:RUNNER_TEMP\stealth\dist\SumatraPDF.exe" "--screenshot=$env:RUNNER_TEMP\stealth\dist\screenshot.bmp"
+
+      # SumatraPDF.exe and the test's screen captures
+      - name: Upload the build
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SumatraPDF-Stealth
+          path: ${{ runner.temp }}/stealth/dist/
+          if-no-files-found: warn
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: SumatraPDF-Stealth
+          path: build
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(tr -d ' \r\n' < VERSION)
+          tag="v$version"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$tag" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match VERSION $version" >&2
+            exit 1
+          fi
+          # the upstream tag without its "rel" suffix: 3.6.1rel -> 3.6.1
+          upstream=$(sed -n 's/^tag=//p' UPSTREAM | tr -d ' \r' | sed 's/rel$//')
+          mkdir -p release
+          exe="release/SumatraPDF-Stealth-$version-64.exe"
+          patch="release/SumatraPDF-Stealth-$version.patch"
+          cp build/SumatraPDF.exe "$exe"
+          cp stealth.patch "$patch"
+          hash=$(sha256sum "$exe" | cut -d ' ' -f 1 | tr 'a-f' 'A-F')
+          notes=".github/release-notes/$tag.md"
+          {
+            if [ -f "$notes" ]; then cat "$notes"; echo; fi
+            printf '## 下载\n\n'
+            printf -- '- `%s`：Windows x64 便携版，放在任意文件夹直接运行。\n' "${exe##*/}"
+            printf -- '- `%s`：源码，即对 SumatraPDF %s 的补丁；构建方法见仓库的 README。\n\n' "${patch##*/}" "$upstream"
+            printf 'SHA-256（exe）：`%s`\n' "$hash"
+          } > release/notes.md
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" "$exe" "$patch" --clobber
+            gh release edit "$tag" --notes-file release/notes.md
+          else
+            gh release create "$tag" "$exe" "$patch" --title "SumatraPDF Stealth $version" \
+              --notes-file release/notes.md --target "$GITHUB_SHA" --latest
+          fi

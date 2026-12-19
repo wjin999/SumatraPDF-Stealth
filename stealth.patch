@@ -1,0 +1,4020 @@
+diff --git a/ext/dav1d/include/compat/msvc/stdatomic.h b/ext/dav1d/include/compat/msvc/stdatomic.h
+index cd04a38..573780d 100644
+--- a/ext/dav1d/include/compat/msvc/stdatomic.h
++++ b/ext/dav1d/include/compat/msvc/stdatomic.h
+@@ -32,6 +32,10 @@
+ #pragma warning(push)
+ #pragma warning(disable:4067)    /* newline for __has_include_next */
+ 
++#ifndef __has_include_next
++#define __has_include_next(x) 0
++#endif
++
+ #if defined(__clang__) && __has_include_next(<stdatomic.h>)
+    /* use the clang stdatomic.h with clang-cl*/
+ #  include_next <stdatomic.h>
+diff --git a/premake5.files.lua b/premake5.files.lua
+index 9606f53..46c593b 100644
+--- a/premake5.files.lua
++++ b/premake5.files.lua
+@@ -772,6 +772,7 @@ function sumatrapdf_files()
+     "TextSelection.*",
+     "Theme.*",
+     "Toolbar.*",
++    "Stealth.*",
+     "Translations.*",
+     "TranslationLangs.cpp",
+     "UpdateCheck.*",
+diff --git a/src/Canvas.cpp b/src/Canvas.cpp
+index f9ebea5..09ff0ac 100644
+--- a/src/Canvas.cpp
++++ b/src/Canvas.cpp
+@@ -37,6 +37,7 @@
+ #include "SumatraConfig.h"
+ #include "WindowTab.h"
+ #include "SumatraPDF.h"
++#include "Stealth.h"
+ #include "EditAnnotations.h"
+ #include "Notifications.h"
+ #include "MainWindow.h"
+@@ -1226,7 +1227,11 @@ static bool DrawDocument(MainWindow* win, HDC hdc, RECT* rcArea) {
+     bool shouldPaint = false;
+     auto* gcols = gGlobalPrefs->fixedPageUI.gradientColors;
+     auto nGCols = gcols->size();
+-    if (paintOnBlackWithoutShadow) {
++    if (win->isStealth) {
++        // stealth mode makes the page background transparent, so it also surrounds the pages
++        AutoDeleteBrush brush = CreateSolidBrush(StealthPageBackground());
++        FillRect(hdc, rcArea, brush);
++    } else if (paintOnBlackWithoutShadow) {
+         AutoDeleteBrush brush = CreateSolidBrush(WIN_COL_BLACK);
+         FillRect(hdc, rcArea, brush);
+     } else if (0 == nGCols) {
+@@ -1306,8 +1311,8 @@ static bool DrawDocument(MainWindow* win, HDC hdc, RECT* rcArea) {
+         }
+ 
+         Rect bounds = pageInfo->pageOnScreen.Intersect(screen);
+-        // don't paint the frame background for images
+-        if (!dm->GetEngine()->IsImageCollection()) {
++        // don't paint the frame background for images (nor in stealth mode)
++        if (!dm->GetEngine()->IsImageCollection() && !win->isStealth) {
+             Rect r = pageInfo->pageOnScreen;
+             auto presMode = win->presentation;
+             PaintPageFrameAndShadow(hdc, bounds, r, presMode);
+@@ -1324,7 +1329,7 @@ static bool DrawDocument(MainWindow* win, HDC hdc, RECT* rcArea) {
+             if (renderDelay != RENDER_DELAY_FAILED) {
+                 if (renderDelay < REPAINT_MESSAGE_DELAY_IN_MS) {
+                     ScheduleRepaint(win, REPAINT_MESSAGE_DELAY_IN_MS / 4);
+-                } else {
++                } else if (!win->isStealth) {
+                     SetTextColor(hdc, colDocTxt);
+                     DrawCenteredText(hdc, bounds, _TRA("Please wait - rendering..."), isRtl);
+                 }
+@@ -1337,15 +1342,17 @@ static bool DrawDocument(MainWindow* win, HDC hdc, RECT* rcArea) {
+                 auto y = bounds.y;
+                 Rectangle(hdc, x, y, x + bounds.dx, y + bounds.dy);
+ #endif
+-                auto prevCol = SetTextColor(hdc, colDocTxt);
+-                DrawCenteredText(hdc, bounds, _TRA("Couldn't render the page"), isRtl);
+-                SetTextColor(hdc, prevCol);
++                if (!win->isStealth) {
++                    auto prevCol = SetTextColor(hdc, colDocTxt);
++                    DrawCenteredText(hdc, bounds, _TRA("Couldn't render the page"), isRtl);
++                    SetTextColor(hdc, prevCol);
++                }
+             }
+             SelectObject(hdc, hPrevFont);
+             continue;
+         }
+ 
+-        if (!renderOutOfDateCue) {
++        if (!renderOutOfDateCue || win->isStealth) {
+             continue;
+         }
+ 
+@@ -1395,9 +1402,19 @@ static void OnPaintDocument(MainWindow* win) {
+             FillRect(hdc, &ps.rcPaint, GetStockBrush(WHITE_BRUSH));
+             break;
+         default:
+-            bool shouldPaint = DrawDocument(win, win->buffer->GetDC(), &ps.rcPaint);
++            RECT rcArea = ps.rcPaint;
++            if (win->isStealth) {
++                // all of it: the stealth window shows the whole buffer (Stealth.cpp)
++                GetClientRect(win->hwndCanvas, &rcArea);
++            }
++            bool shouldPaint = DrawDocument(win, win->buffer->GetDC(), &rcArea);
+             if (!gNoFlickerRender || shouldPaint) {
+-                win->buffer->Flush(hdc);
++                if (win->isStealth) {
++                    // shown through the transparent stealth window instead (Stealth.cpp)
++                    StealthPresent(win, hdc);
++                } else {
++                    win->buffer->Flush(hdc);
++                }
+             }
+     }
+ 
+@@ -1407,6 +1424,20 @@ static void OnPaintDocument(MainWindow* win) {
+     }
+ }
+ 
++// Paints all of the canvas of a window in stealth mode and shows it (Stealth.cpp). Windows does not
++// ask for that while the window is hidden, nor for all of a layered window it has not shown yet.
++void StealthPaintCanvas(MainWindow* win) {
++    if (!win || !win->isStealth || !win->AsFixed() || !win->buffer || win->presentation) {
++        return;
++    }
++    RECT rcArea;
++    GetClientRect(win->hwndCanvas, &rcArea);
++    DrawDocument(win, win->buffer->GetDC(), &rcArea);
++    HDC hdc = GetDC(win->hwndCanvas);
++    StealthPresent(win, hdc);
++    ReleaseDC(win->hwndCanvas, hdc);
++}
++
+ static void SetTextOrArrorCursor(DisplayModel* dm, Point pt) {
+     if (dm->IsOverText(pt)) {
+         SetCursorCached(IDC_IBEAM);
+diff --git a/src/EditAnnotations.cpp b/src/EditAnnotations.cpp
+index 2d285a7..c91e889 100644
+--- a/src/EditAnnotations.cpp
++++ b/src/EditAnnotations.cpp
+@@ -38,6 +38,7 @@ extern "C" {
+ #include "Canvas.h"
+ #include "Commands.h"
+ #include "DarkModeSubclass.h"
++#include "Stealth.h"
+ 
+ #include "utils/Log.h"
+ 
+@@ -1559,6 +1560,8 @@ void ShowEditAnnotationsWindow(WindowTab* tab, Annotation* annot, EditAnnotFocus
+     EditAnnotationsWindow* ew = tab->editAnnotsWindow;
+     if (ew) {
+         bool isNew = annot != ew->tab->win->annotationUnderCursor;
++        // in stealth mode, above the reader (Stealth.cpp)
++        StealthKeepAboveReader(tab->win, ew->hwnd);
+         HwndMakeVisible(ew->hwnd);
+         SetForegroundWindow(ew->hwnd);
+         if (ew->listBox && ew->listBox->model->ItemsCount() > 0) {
+@@ -1638,5 +1641,7 @@ void ShowEditAnnotationsWindow(WindowTab* tab, Annotation* annot, EditAnnotFocus
+ 
+     // important to call this after hooking up onSize to ensure
+     // first layout is triggered
++    // in stealth mode, above the reader (Stealth.cpp)
++    StealthKeepAboveReader(tab->win, ew->hwnd);
+     ew->SetIsVisible(true);
+ }
+diff --git a/src/EngineMupdf.cpp b/src/EngineMupdf.cpp
+index 7730155..ddb1a2d 100644
+--- a/src/EngineMupdf.cpp
++++ b/src/EngineMupdf.cpp
+@@ -28,6 +28,7 @@ extern "C" {
+ #include "DocController.h"
+ #include "EngineBase.h"
+ #include "EngineMupdf.h"
++#include "Stealth.h"
+ #include "EngineAll.h"
+ #include "EbookBase.h"
+ #include "EbookDoc.h"
+@@ -36,6 +37,10 @@ extern "C" {
+ 
+ #include "utils/Log.h"
+ 
++// set by stealth mode (Stealth.cpp); defined here because this file is also built into
++// PdfFilter and PdfPreview, which have no stealth mode
++bool gStealthHideImages = false;
++
+ // A5
+ static float layoutA5DxPt = 420.F;
+ static float layoutA5DyPt = 595.F;
+@@ -3050,6 +3055,11 @@ RenderedBitmap* EngineMupdf::RenderPage(RenderPageArgs& args) {
+             // TODO: in printing different style. old code use pdf_run_page_with_usage(), with usage ="View"
+             // or "Print". "Export" is not used
+             dev = fz_new_draw_device(ctx, ctm, pix);
++            if (gStealthHideImages) {
++                // leave images out (stealth mode, Stealth.cpp)
++                dev->fill_image = nullptr;
++                dev->fill_image_mask = nullptr;
++            }
+             if (hideAnnotations) {
+                 pdf_run_page_contents_with_usage(ctx, pdfpage, dev, fz_identity, usage, fzcookie);
+                 pdf_run_page_widgets_with_usage(ctx, pdfpage, dev, fz_identity, usage, fzcookie);
+@@ -3079,6 +3089,11 @@ RenderedBitmap* EngineMupdf::RenderPage(RenderPageArgs& args) {
+             // fz_clear_pixmap(ctx, pix);
+             // fz_fill_pixmap_with_color(ctx, pix, )
+             dev = fz_new_draw_device(ctx, ctm, pix);
++            if (gStealthHideImages) {
++                // leave images out (stealth mode, Stealth.cpp)
++                dev->fill_image = nullptr;
++                dev->fill_image_mask = nullptr;
++            }
+             fz_run_page_contents(ctx, page, dev, fz_identity, NULL);
+             fz_close_device(ctx, dev);
+             fz_drop_device(ctx, dev);
+diff --git a/src/MainWindow.cpp b/src/MainWindow.cpp
+index ac85223..965acbc 100644
+--- a/src/MainWindow.cpp
++++ b/src/MainWindow.cpp
+@@ -42,6 +42,7 @@
+ #include "Flags.h"
+ #include "StressTesting.h"
+ #include "Translations.h"
++#include "Stealth.h"
+ #include "uia/Provider.h"
+ 
+ #include "utils/Log.h"
+@@ -736,7 +737,8 @@ MainWindow* FindMainWindowByHwnd(HWND hwnd) {
+         return nullptr;
+     }
+     for (MainWindow* win : gWindows) {
+-        if ((win->hwndFrame == hwnd) || ::IsChild(win->hwndFrame, hwnd)) {
++        // also the table of contents and the favorites in stealth mode, in a window of their own
++        if ((win->hwndFrame == hwnd) || ::IsChild(win->hwndFrame, hwnd) || StealthSidebarContains(win, hwnd)) {
+             return win;
+         }
+     }
+diff --git a/src/MainWindow.h b/src/MainWindow.h
+index 311e517..f358a65 100644
+--- a/src/MainWindow.h
++++ b/src/MainWindow.h
+@@ -185,6 +185,8 @@ struct MainWindow {
+     Vec<StaticLink*> staticLinks;
+ 
+     bool isFullScreen = false;
++    // stealth reading mode (Stealth.cpp)
++    bool isStealth = false;
+     PresentationMode presentation = PM_DISABLED;
+     int windowStateBeforePresentation = 0;
+ 
+diff --git a/src/Menu.cpp b/src/Menu.cpp
+index 54b6f74..23d695c 100644
+--- a/src/Menu.cpp
++++ b/src/Menu.cpp
+@@ -29,6 +29,7 @@
+ #include "AppColors.h"
+ #include "SumatraConfig.h"
+ #include "SumatraPDF.h"
++#include "Stealth.h"
+ #include "SumatraDialogs.h"
+ #include "MainWindow.h"
+ #include "WindowTab.h"
+@@ -1435,6 +1436,12 @@ HMENU BuildMenuFromDef(MenuDef* menuDef, HMENU menu, BuildMenuCtx* ctx) {
+             AppendMenuW(menu, flags, md.idOrSubmenu, ws);
+         }
+     }
++    // stealth reading mode items (Stealth.cpp)
++    if (menuDef == menuDefView) {
++        StealthAddToViewMenu(menu);
++    } else if (menuDef == menuDefSettings) {
++        StealthAddToSettingsMenu(menu);
++    }
+     RemoveBadMenuSeparators(menu);
+     return menu;
+ }
+@@ -1841,6 +1848,8 @@ void OnWindowContextMenu(MainWindow* win, int x, int y) {
+     if (gGlobalPrefs->showToolbar) {
+         MenuRemove(popup, CmdToggleToolbar);
+     }
++    // stealth reading mode items (Stealth.cpp)
++    StealthAppendContextMenu(win, popup);
+     RemoveBadMenuSeparators(popup);
+ 
+     POINT pt = {x, y};
+@@ -1858,6 +1867,10 @@ void OnWindowContextMenu(MainWindow* win, int x, int y) {
+         return;
+     }
+ 
++    if (StealthOnCommand(win, cmdId)) {
++        return;
++    }
++
+     auto cmd = FindCustomCommand(cmdId);
+     if (cmd && cmd->origId == CmdSelectionHandler) {
+         HwndSendCommand(win->hwndFrame, cmd->id);
+@@ -2292,7 +2305,7 @@ void UpdateAppMenu(MainWindow* win, HMENU m) {
+ void ToggleMenuBar(MainWindow* win, bool showTemporarily) {
+     ReportIf(!win->menu);
+ 
+-    if (win->presentation || win->isFullScreen) {
++    if (win->presentation || win->isFullScreen || win->isStealth) {
+         return;
+     }
+ 
+diff --git a/src/SearchAndDDE.cpp b/src/SearchAndDDE.cpp
+index 28ad153..4791f4e 100644
+--- a/src/SearchAndDDE.cpp
++++ b/src/SearchAndDDE.cpp
+@@ -90,7 +90,7 @@ void FindFirst(MainWindow* win) {
+     }
+ 
+     // Don't show a dialog if we don't have to - use the Toolbar instead
+-    if (gGlobalPrefs->showToolbar && !win->isFullScreen && !win->presentation) {
++    if (gGlobalPrefs->showToolbar && !win->isFullScreen && !win->presentation && !win->isStealth) {
+         if (hadFindFocus) {
+             // find bar already focused: treat Ctrl+F as "find next"
+             FindTextOnThread(win, TextSearch::Direction::Forward, true);
+diff --git a/src/Stealth.cpp b/src/Stealth.cpp
+new file mode 100644
+index 0000000..1e42929
+--- /dev/null
++++ b/src/Stealth.cpp
+@@ -0,0 +1,2950 @@
++/* Copyright 2026 the SumatraPDF project authors (see AUTHORS file).
++   License: GPLv3 */
++
++// Stealth reading mode, added by the "SumatraPDF Stealth" modification (not in upstream SumatraPDF).
++//
++// Only the document stays on screen, without menu, toolbar, tabs and sidebar, and its page
++// background becomes transparent. Each time the canvas is painted, its pixels are turned into
++// premultiplied ARGB: the page background becomes transparent, and every other pixel keeps its
++// color, with the alpha that undoes its anti-aliasing against the background, so the text looks
++// right over any window behind it. The background keeps an alpha of 1/255 so that the whole reader
++// still receives the mouse wheel.
++//
++// Without a window frame (the default), the frame also loses its caption, borders and taskbar
++// button and becomes a layered window, updated with UpdateLayeredWindow(). With a window frame, it
++// keeps a normal caption and borders, titled only "SumatraPDF", and DWM composes its client area
++// with the alpha of the painted pixels (blur behind an empty region, which blurs nothing).
++//
++// Attached to the window below it, the frame becomes an owned window of that window: Windows then
++// keeps it right above that window and hides and shows it with that window's minimize and
++// restore. WinEvent hooks follow the window's moves and resizes, hide the reader while the window
++// is hidden and find the window again when its program is reopened. A reader moved or resized by
++// its frame is attached to the window below its new place.
++//
++// The settings are changed in a dialog (Settings > Stealth Mode Settings...) and kept in
++// SumatraPDF-stealth.txt next to SumatraPDF-settings.txt. The texts are translated by SumatraPDF's
++// own translations (translations/translations-good.txt), into the language SumatraPDF uses.
++
++#include "utils/BaseUtil.h"
++#include "utils/ScopedWin.h"
++#include "utils/WinDynCalls.h"
++#include "utils/Dpi.h"
++#include "utils/WinUtil.h"
++
++#include <commctrl.h>
++
++#include "wingui/UIModels.h"
++
++#include "Settings.h"
++#include "AppSettings.h"
++#include "DocController.h"
++#include "EngineBase.h"
++#include "Annotation.h"
++#include "GlobalPrefs.h"
++#include "SumatraPDF.h"
++#include "MainWindow.h"
++#include "WindowTab.h"
++#include "Commands.h"
++#include "AppTools.h"
++#include "Translations.h"
++#include "Theme.h"
++#include "Notifications.h"
++#include "wingui/Layout.h"
++#include "wingui/WinGui.h"
++#include "DarkModeSubclass.h"
++#include "Stealth.h"
++
++// gStealthHideImages is defined in EngineMupdf.cpp
++
++namespace {
++
++// commands of the stealth menu items, far above the ids SumatraPDF assigns
++enum {
++    kCmdStealthToggle = 0xE100,
++    kCmdStealthAttach,
++    kCmdStealthDetach,
++    kCmdStealthClickThrough,
++    kCmdStealthHideImages,
++    kCmdStealthSettings,
++    kCmdStealthExit,
++    kCmdStealthFrame,
++};
++
++enum {
++    kHotkeyToggle = 1,
++    kHotkeyHide,
++    kHotkeyClickThrough,
++    kHotkeyNextPage,
++    kHotkeyPrevPage,
++    kHotkeyCount = kHotkeyPrevPage,
++};
++
++constexpr UINT_PTR kTimerId = 1;
++constexpr int kMinDx = 120;
++constexpr int kMinDy = 40;
++constexpr int kHotkeyCch = 48;
++// the title of the frame in stealth mode, instead of the document's name
++const WCHAR* const kStealthTitle = L"SumatraPDF";
++
++enum AnchorMode {
++    kAnchorStretch = 0,
++    kAnchorStart = 1,
++    kAnchorEnd = 2,
++};
++
++// Keeps the reader at the same place inside the window it is attached to, for each axis: a
++// reader covering at least half of the window stretches with it, a smaller one keeps its size
++// and its distance from the nearer edge.
++struct AxisAnchor {
++    int mode = kAnchorStretch;
++    // stretch: distance from the start edge; start / end: distance from that edge
++    int a = 0;
++    // stretch: distance from the end edge; start / end: size
++    int b = 0;
++};
++
++struct StealthPrefs {
++    bool showFrame = false;
++    bool attachToWindow = true;
++    bool alwaysOnTop = true;
++    bool activateOnClick = false;
++    bool clickThrough = false;
++    bool hideImages = false;
++    bool hideFromTaskbar = true;
++    int textOpacity = 100;
++    int backgroundOpacity = 0;
++    char hotkeyToggle[kHotkeyCch] = "Ctrl+Alt+S";
++    char hotkeyHide[kHotkeyCch] = "Ctrl+Alt+/";
++    char hotkeyClickThrough[kHotkeyCch] = "Ctrl+Alt+M";
++    char hotkeyNextPage[kHotkeyCch] = "Ctrl+Alt+.";
++    char hotkeyPrevPage[kHotkeyCch] = "Ctrl+Alt+,";
++
++    // kept by the program
++    bool resume = false;
++    // the document area of the reader on the screen
++    Rect rect;
++    WCHAR attachedProcess[MAX_PATH] = {};
++    WCHAR attachedClass[256] = {};
++    WCHAR attachedTitle[512] = {};
++    bool hasAnchors = false;
++    AxisAnchor horizontal;
++    AxisAnchor vertical;
++    // set while reading the file
++    bool readHorizontal = false;
++    bool readVertical = false;
++};
++
++struct Attachment {
++    bool active = false; // attached to a window, which may be closed right now
++    bool lost = false;   // that window is closed: waiting for it to be opened again
++    HWND target = nullptr;
++    DWORD processId = 0;
++    WCHAR processName[MAX_PATH] = {};
++    WCHAR className[256] = {};
++    WCHAR title[512] = {};
++    AxisAnchor horizontal;
++    AxisAnchor vertical;
++    HWINEVENTHOOK hooks[8] = {};
++    int hookCount = 0;
++};
++
++struct StealthState {
++    MainWindow* win = nullptr; // the window in stealth mode, if any
++    LONG_PTR savedStyle = 0;
++    LONG_PTR savedExStyle = 0;
++    bool wasZoomed = false;
++    // distances from the normal frame to the canvas, to put the frame back around the canvas
++    int insetLeft = 0;
++    int insetTop = 0;
++    int insetRight = 0;
++    int insetBottom = 0;
++    bool hiddenByUser = false;
++    // the reader has a window frame (StealthPrefs::showFrame when it was last applied)
++    bool framed = false;
++    // the user moves or resizes the reader by its frame
++    bool userMoving = false;
++    // the window of a remembered attachment that was not open when stealth mode resumed
++    bool pendingAttach = false;
++};
++
++struct LayerBuffer {
++    HDC dc = nullptr;
++    HBITMAP bmp = nullptr;
++    HGDIOBJ prevBmp = nullptr;
++    u32* bits = nullptr;
++    int dx = 0;
++    int dy = 0;
++};
++
++StealthPrefs gStealthPrefs;
++StealthState gStealth;
++Attachment gAttach;
++LayerBuffer gLayer;
++HWND gStealthHwnd = nullptr;
++HWND gHiddenOwner = nullptr;
++HWND gBossHiddenHwnd = nullptr;
++WCHAR gStealthSettingsPath[MAX_PATH] = {};
++// when the settings file was last read or saved, to notice that it was edited
++FILETIME gSettingsFileTime = {};
++bool gStealthInitialized = false;
++bool gSettingsDialogOpen = false;
++
++// The transparent reader cannot show the sidebar (a layered window updated with
++// UpdateLayeredWindow() shows none of its child windows, and with a window frame they would be as
++// see-through as the page background). While the table of contents or the favorites are open in
++// stealth mode, as from the context menu, their boxes move into a window of their own next to the
++// reader, owned by it: it stays above the reader and is hidden and shown with it.
++struct SidebarWindow {
++    HWND hwnd = nullptr;
++    MainWindow* win = nullptr;
++    // the frame the boxes came from, and go back to
++    HWND frame = nullptr;
++    HWND tocBox = nullptr;
++    HWND favBox = nullptr;
++    // the user moves or resizes it
++    bool userMoving = false;
++    // put somewhere by the user: it stays there, relative to the document
++    bool userPlaced = false;
++    Point offset;
++    Size size;
++};
++SidebarWindow gSidebar;
++
++// Windows of SumatraPDF opened in stealth mode, as the annotation editor, that are owned by the
++// reader to stay above it: a reader that is always on top would hide them, and a reader attached to
++// a window in front would have them open behind that window.
++Vec<HWND> gKeptAbove;
++
++// ----- texts -----
++
++// An English text of stealth mode, translated into the language SumatraPDF uses. The translations
++// are in translations/translations-good.txt, with SumatraPDF's own.
++TempWStr TrW(const char* s) {
++    return ToWStrTemp(_TRA(s));
++}
++
++// the translation of a text with one "%s", replaced by arg
++void FormatTrW(WCHAR* out, size_t cch, const char* s, const WCHAR* arg) {
++    const WCHAR* text = TrW(s);
++    const WCHAR* pos = wcsstr(text, L"%s");
++    if (!pos) {
++        _snwprintf_s(out, cch, _TRUNCATE, L"%ls", text);
++        return;
++    }
++    _snwprintf_s(out, cch, _TRUNCATE, L"%.*ls%ls%ls", (int)(pos - text), text, arg, pos + 2);
++}
++
++// a menu item: the translated text with the hotkey on its right
++void MenuLabel(WCHAR* out, size_t cch, const char* s, const char* hotkey) {
++    if (hotkey && hotkey[0]) {
++        _snwprintf_s(out, cch, _TRUNCATE, L"%ls\t%ls", TrW(s), ToWStrTemp(hotkey));
++    } else {
++        _snwprintf_s(out, cch, _TRUNCATE, L"%ls", TrW(s));
++    }
++}
++
++// "&" in a menu item underlines the next letter: "&&" shows "&"
++void EscapeAmpersands(WCHAR* s, size_t cch) {
++    WCHAR copy[700];
++    _snwprintf_s(copy, dimof(copy), _TRUNCATE, L"%ls", s);
++    size_t o = 0;
++    for (const WCHAR* c = copy; *c && o + 2 < cch; c++) {
++        if (*c == L'&') {
++            s[o++] = L'&';
++        }
++        s[o++] = *c;
++    }
++    s[o] = 0;
++}
++
++// ----- small helpers -----
++
++int Clamp(int v, int lo, int hi) {
++    if (v < lo) {
++        return lo;
++    }
++    return v > hi ? hi : v;
++}
++
++void CopyW(WCHAR* dst, size_t cch, const WCHAR* src) {
++    if (cch == 0) {
++        return;
++    }
++    size_t i = 0;
++    for (; src && src[i] && i + 1 < cch; i++) {
++        dst[i] = src[i];
++    }
++    dst[i] = 0;
++}
++
++void CopyA(char* dst, size_t cch, const char* src) {
++    if (cch == 0) {
++        return;
++    }
++    size_t i = 0;
++    for (; src && src[i] && i + 1 < cch; i++) {
++        dst[i] = src[i];
++    }
++    dst[i] = 0;
++}
++
++bool IsSpaceA(char c) {
++    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
++}
++
++// trims s in place and returns its start
++char* TrimA(char* s) {
++    while (*s && IsSpaceA(*s)) {
++        s++;
++    }
++    size_t n = strlen(s);
++    while (n > 0 && IsSpaceA(s[n - 1])) {
++        s[--n] = 0;
++    }
++    return s;
++}
++
++bool EqIA(const char* a, const char* b) {
++    return _stricmp(a, b) == 0;
++}
++
++bool ParseBool(const char* s, bool def) {
++    if (EqIA(s, "true") || EqIA(s, "1") || EqIA(s, "yes") || EqIA(s, "on")) {
++        return true;
++    }
++    if (EqIA(s, "false") || EqIA(s, "0") || EqIA(s, "no") || EqIA(s, "off")) {
++        return false;
++    }
++    return def;
++}
++
++int ParseInt(const char* s, int def) {
++    char* end = nullptr;
++    long v = strtol(s, &end, 10);
++    if (end == s) {
++        return def;
++    }
++    return (int)v;
++}
++
++const char* AnchorModeName(int mode) {
++    if (mode == kAnchorStart) {
++        return "start";
++    }
++    return mode == kAnchorEnd ? "end" : "stretch";
++}
++
++bool ParseAnchor(const char* s, AxisAnchor& out) {
++    char mode[16] = {};
++    int a = 0;
++    int b = 0;
++    if (sscanf(s, "%15s %d %d", mode, &a, &b) != 3) {
++        return false;
++    }
++    if (EqIA(mode, "stretch")) {
++        out.mode = kAnchorStretch;
++    } else if (EqIA(mode, "start")) {
++        out.mode = kAnchorStart;
++    } else if (EqIA(mode, "end")) {
++        out.mode = kAnchorEnd;
++    } else {
++        return false;
++    }
++    if (out.mode != kAnchorStretch && b <= 0) {
++        return false;
++    }
++    out.a = a;
++    out.b = b;
++    return true;
++}
++
++AxisAnchor ComputeAxis(int start, int size, int targetStart, int targetSize) {
++    AxisAnchor anchor;
++    int before = start - targetStart;
++    int after = targetStart + targetSize - (start + size);
++    if (size * 2 >= targetSize) {
++        anchor.mode = kAnchorStretch;
++        anchor.a = before;
++        anchor.b = after;
++    } else if (before <= after) {
++        anchor.mode = kAnchorStart;
++        anchor.a = before;
++        anchor.b = size;
++    } else {
++        anchor.mode = kAnchorEnd;
++        anchor.a = after;
++        anchor.b = size;
++    }
++    return anchor;
++}
++
++void PlaceAxis(const AxisAnchor& anchor, int targetStart, int targetSize, int minSize, int& pos, int& size) {
++    if (anchor.mode == kAnchorStretch) {
++        pos = targetStart + anchor.a;
++        size = std::max(minSize, targetSize - anchor.a - anchor.b);
++        return;
++    }
++    int room = std::max(minSize, targetSize - std::max(0, anchor.a));
++    size = std::max(minSize, std::min(anchor.b, room));
++    pos = anchor.mode == kAnchorStart ? targetStart + anchor.a : targetStart + targetSize - anchor.a - size;
++}
++
++// ----- hotkeys -----
++
++struct Hotkey {
++    UINT mods = 0; // MOD_CONTROL, MOD_ALT, MOD_SHIFT, MOD_WIN
++    UINT vk = 0;
++};
++
++struct NamedKey {
++    const char* name;
++    UINT vk;
++};
++
++// the first name of a key is the one written for it
++const NamedKey gNamedKeys[] = {
++    {"Space", VK_SPACE},
++    {"Enter", VK_RETURN},
++    {"Tab", VK_TAB},
++    {"Esc", VK_ESCAPE},
++    {"Escape", VK_ESCAPE},
++    {"Home", VK_HOME},
++    {"End", VK_END},
++    {"PageUp", VK_PRIOR},
++    {"PgUp", VK_PRIOR},
++    {"PageDown", VK_NEXT},
++    {"PgDn", VK_NEXT},
++    {"Up", VK_UP},
++    {"Down", VK_DOWN},
++    {"Left", VK_LEFT},
++    {"Right", VK_RIGHT},
++    {"Insert", VK_INSERT},
++    {"Ins", VK_INSERT},
++    {"Delete", VK_DELETE},
++    {"Del", VK_DELETE},
++    {"Backspace", VK_BACK},
++    {"Pause", VK_PAUSE},
++    {"Plus", VK_OEM_PLUS},
++    {"Minus", VK_OEM_MINUS},
++    {"NumMultiply", VK_MULTIPLY},
++    {"NumAdd", VK_ADD},
++    {"NumSubtract", VK_SUBTRACT},
++    {"NumDecimal", VK_DECIMAL},
++    {"NumDivide", VK_DIVIDE},
++};
++
++struct CharKey {
++    char c;
++    UINT vk;
++};
++
++const CharKey gCharKeys[] = {
++    {'/', VK_OEM_2},  {'.', VK_OEM_PERIOD}, {',', VK_OEM_COMMA}, {';', VK_OEM_1},
++    {'\'', VK_OEM_7}, {'[', VK_OEM_4},      {']', VK_OEM_6},     {'\\', VK_OEM_5},
++    {'-', VK_OEM_MINUS}, {'=', VK_OEM_PLUS}, {'`', VK_OEM_3},
++};
++
++bool AllDigits(const char* s) {
++    if (!*s) {
++        return false;
++    }
++    for (; *s; s++) {
++        if (*s < '0' || *s > '9') {
++            return false;
++        }
++    }
++    return true;
++}
++
++UINT KeyNameToVk(const char* name) {
++    size_t n = strlen(name);
++    if (n == 1) {
++        char c = name[0];
++        if (c >= 'a' && c <= 'z') {
++            return (UINT)(c - 'a' + 'A');
++        }
++        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
++            return (UINT)c;
++        }
++        for (const CharKey& key : gCharKeys) {
++            if (key.c == c) {
++                return key.vk;
++            }
++        }
++        return 0;
++    }
++    if ((name[0] == 'F' || name[0] == 'f') && n <= 3 && AllDigits(name + 1)) {
++        int f = atoi(name + 1);
++        if (f >= 1 && f <= 24) {
++            return (UINT)(VK_F1 + f - 1);
++        }
++    }
++    if (n == 4 && _strnicmp(name, "Num", 3) == 0 && AllDigits(name + 3)) {
++        return (UINT)(VK_NUMPAD0 + (name[3] - '0'));
++    }
++    // a key without a name, by its virtual-key code
++    if (name[0] == '#' && AllDigits(name + 1)) {
++        int vk = atoi(name + 1);
++        return vk > 0 && vk < 255 ? (UINT)vk : 0;
++    }
++    for (const NamedKey& key : gNamedKeys) {
++        if (EqIA(name, key.name)) {
++            return key.vk;
++        }
++    }
++    return 0;
++}
++
++// the name KeyNameToVk() reads for a key
++void KeyName(UINT vk, char* out, size_t cch) {
++    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) {
++        snprintf(out, cch, "%c", (char)vk);
++        return;
++    }
++    if (vk >= VK_F1 && vk <= VK_F24) {
++        snprintf(out, cch, "F%d", (int)(vk - VK_F1 + 1));
++        return;
++    }
++    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
++        snprintf(out, cch, "Num%d", (int)(vk - VK_NUMPAD0));
++        return;
++    }
++    for (const CharKey& key : gCharKeys) {
++        if (key.vk == vk) {
++            snprintf(out, cch, "%c", key.c);
++            return;
++        }
++    }
++    for (const NamedKey& key : gNamedKeys) {
++        if (key.vk == vk) {
++            snprintf(out, cch, "%s", key.name);
++            return;
++        }
++    }
++    snprintf(out, cch, "#%d", (int)vk);
++}
++
++// "Ctrl+Alt+S" etc.; empty means no hotkey
++bool ParseHotkey(const char* text, Hotkey& out) {
++    out = Hotkey{};
++    char buf[64];
++    CopyA(buf, sizeof(buf), text);
++    char* s = TrimA(buf);
++    if (!*s) {
++        return false;
++    }
++    char* part = s;
++    for (;;) {
++        char* plus = strchr(part, '+');
++        // a trailing "+" key ("Ctrl++") is not supported: use "Plus"
++        if (!plus) {
++            break;
++        }
++        *plus = 0;
++        char* mod = TrimA(part);
++        if (EqIA(mod, "Ctrl") || EqIA(mod, "Control")) {
++            out.mods |= MOD_CONTROL;
++        } else if (EqIA(mod, "Alt")) {
++            out.mods |= MOD_ALT;
++        } else if (EqIA(mod, "Shift")) {
++            out.mods |= MOD_SHIFT;
++        } else if (EqIA(mod, "Win")) {
++            out.mods |= MOD_WIN;
++        } else {
++            return false;
++        }
++        part = plus + 1;
++    }
++    out.vk = KeyNameToVk(TrimA(part));
++    bool isFunctionKey = out.vk >= VK_F1 && out.vk <= VK_F24;
++    if (out.vk == 0 || (out.mods == 0 && !isFunctionKey)) {
++        out = Hotkey{};
++        return false;
++    }
++    return true;
++}
++
++// writes a hotkey as ParseHotkey() reads it; empty for none
++void FormatHotkey(const Hotkey& hotkey, char* out, size_t cch) {
++    out[0] = 0;
++    if (hotkey.vk == 0) {
++        return;
++    }
++    char key[32];
++    KeyName(hotkey.vk, key, sizeof(key));
++    snprintf(out, cch, "%s%s%s%s%s", (hotkey.mods & MOD_CONTROL) ? "Ctrl+" : "", (hotkey.mods & MOD_ALT) ? "Alt+" : "",
++             (hotkey.mods & MOD_SHIFT) ? "Shift+" : "", (hotkey.mods & MOD_WIN) ? "Win+" : "", key);
++}
++
++// the value of a hotkey control (msctls_hotkey32) for a hotkey; it cannot show the Win key
++WORD ToHotkeyControlValue(const Hotkey& hotkey) {
++    UINT flags = 0;
++    if (hotkey.mods & MOD_SHIFT) {
++        flags |= HOTKEYF_SHIFT;
++    }
++    if (hotkey.mods & MOD_CONTROL) {
++        flags |= HOTKEYF_CONTROL;
++    }
++    if (hotkey.mods & MOD_ALT) {
++        flags |= HOTKEYF_ALT;
++    }
++    // these keys are also on the numeric keypad: the control tells them apart by this flag
++    switch (hotkey.vk) {
++        case VK_PRIOR:
++        case VK_NEXT:
++        case VK_END:
++        case VK_HOME:
++        case VK_LEFT:
++        case VK_UP:
++        case VK_RIGHT:
++        case VK_DOWN:
++        case VK_INSERT:
++        case VK_DELETE:
++        case VK_DIVIDE:
++            flags |= HOTKEYF_EXT;
++            break;
++    }
++    return MAKEWORD(hotkey.vk, flags);
++}
++
++Hotkey FromHotkeyControlValue(WORD value) {
++    Hotkey hotkey;
++    hotkey.vk = LOBYTE(value);
++    UINT flags = HIBYTE(value);
++    if (flags & HOTKEYF_SHIFT) {
++        hotkey.mods |= MOD_SHIFT;
++    }
++    if (flags & HOTKEYF_CONTROL) {
++        hotkey.mods |= MOD_CONTROL;
++    }
++    if (flags & HOTKEYF_ALT) {
++        hotkey.mods |= MOD_ALT;
++    }
++    return hotkey;
++}
++
++char* HotkeyField(StealthPrefs& p, int id) {
++    switch (id) {
++        case kHotkeyToggle:
++            return p.hotkeyToggle;
++        case kHotkeyHide:
++            return p.hotkeyHide;
++        case kHotkeyClickThrough:
++            return p.hotkeyClickThrough;
++        case kHotkeyNextPage:
++            return p.hotkeyNextPage;
++        default:
++            return p.hotkeyPrevPage;
++    }
++}
++
++void UnregisterStealthHotkeys() {
++    if (!gStealthHwnd) {
++        return;
++    }
++    for (int id = 1; id <= kHotkeyCount; id++) {
++        UnregisterHotKey(gStealthHwnd, id);
++    }
++}
++
++// registers the hotkeys of p; returns the id of the first one that another program (or another of
++// them) already uses, 0 when all could be registered
++int RegisterStealthHotkeys(StealthPrefs& p) {
++    if (!gStealthHwnd) {
++        return 0;
++    }
++    UnregisterStealthHotkeys();
++    int failed = 0;
++    for (int id = 1; id <= kHotkeyCount; id++) {
++        Hotkey hotkey;
++        if (!ParseHotkey(HotkeyField(p, id), hotkey)) {
++            continue;
++        }
++        if (!RegisterHotKey(gStealthHwnd, id, hotkey.mods | MOD_NOREPEAT, hotkey.vk) && failed == 0) {
++            failed = id;
++        }
++    }
++    return failed;
++}
++
++// ----- settings file -----
++
++void EnsureSettingsPath() {
++    if (gStealthSettingsPath[0]) {
++        return;
++    }
++    TempStr path = GetPathInAppDataDirTemp("SumatraPDF-stealth.txt");
++    if (path) {
++        CopyW(gStealthSettingsPath, dimof(gStealthSettingsPath), ToWStrTemp(path));
++    }
++}
++
++// A virus scanner, the search indexer or an editor may have the settings file open for a moment.
++// Sharing it with them, and trying again for a moment when one of them does not share it, keeps
++// reading and saving it from failing.
++HANDLE OpenSettingsFile(const WCHAR* path, DWORD access, DWORD share, DWORD disposition) {
++    for (int attempt = 1;; attempt++) {
++        HANDLE h = CreateFileW(path, access, share, nullptr, disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
++        DWORD err = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
++        if (h != INVALID_HANDLE_VALUE || attempt >= 10 ||
++            (err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION)) {
++            return h;
++        }
++        Sleep(10);
++    }
++}
++
++char* ReadWholeFile(const WCHAR* path) {
++    HANDLE h = OpenSettingsFile(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                                OPEN_EXISTING);
++    if (h == INVALID_HANDLE_VALUE) {
++        return nullptr;
++    }
++    LARGE_INTEGER size{};
++    char* data = nullptr;
++    if (GetFileSizeEx(h, &size) && size.QuadPart < 1024 * 1024) {
++        DWORD n = (DWORD)size.QuadPart;
++        data = (char*)malloc((size_t)n + 1);
++        DWORD read = 0;
++        if (data && ReadFile(h, data, n, &read, nullptr)) {
++            data[read] = 0;
++        } else {
++            free(data);
++            data = nullptr;
++        }
++    }
++    CloseHandle(h);
++    return data;
++}
++
++bool WriteWholeFile(const WCHAR* path, const char* data, size_t len) {
++    // others may go on reading it, but not writing it at the same time
++    HANDLE h = OpenSettingsFile(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, CREATE_ALWAYS);
++    if (h == INVALID_HANDLE_VALUE) {
++        return false;
++    }
++    DWORD written = 0;
++    bool ok = WriteFile(h, data, (DWORD)len, &written, nullptr) && written == (DWORD)len;
++    CloseHandle(h);
++    return ok;
++}
++
++// when the settings file was last written; zero when there is none
++FILETIME SettingsFileTime() {
++    WIN32_FILE_ATTRIBUTE_DATA data{};
++    if (!gStealthSettingsPath[0] || !GetFileAttributesExW(gStealthSettingsPath, GetFileExInfoStandard, &data)) {
++        return FILETIME{};
++    }
++    return data.ftLastWriteTime;
++}
++
++void SetWide(WCHAR* dst, size_t cch, const char* utf8) {
++    CopyW(dst, cch, ToWStrTemp(utf8));
++}
++
++void ApplySetting(const char* key, const char* value) {
++    StealthPrefs& p = gStealthPrefs;
++    if (EqIA(key, "ShowFrame")) {
++        p.showFrame = ParseBool(value, p.showFrame);
++    } else if (EqIA(key, "AttachToWindow")) {
++        p.attachToWindow = ParseBool(value, p.attachToWindow);
++    } else if (EqIA(key, "AlwaysOnTop")) {
++        p.alwaysOnTop = ParseBool(value, p.alwaysOnTop);
++    } else if (EqIA(key, "ActivateOnClick")) {
++        p.activateOnClick = ParseBool(value, p.activateOnClick);
++    } else if (EqIA(key, "ClickThrough")) {
++        p.clickThrough = ParseBool(value, p.clickThrough);
++    } else if (EqIA(key, "HideImages")) {
++        p.hideImages = ParseBool(value, p.hideImages);
++    } else if (EqIA(key, "HideFromTaskbar")) {
++        p.hideFromTaskbar = ParseBool(value, p.hideFromTaskbar);
++    } else if (EqIA(key, "TextOpacity")) {
++        p.textOpacity = Clamp(ParseInt(value, p.textOpacity), 10, 100);
++    } else if (EqIA(key, "BackgroundOpacity")) {
++        p.backgroundOpacity = Clamp(ParseInt(value, p.backgroundOpacity), 0, 100);
++    } else if (EqIA(key, "HotkeyToggleStealth")) {
++        CopyA(p.hotkeyToggle, sizeof(p.hotkeyToggle), value);
++    } else if (EqIA(key, "HotkeyHide")) {
++        CopyA(p.hotkeyHide, sizeof(p.hotkeyHide), value);
++    } else if (EqIA(key, "HotkeyClickThrough")) {
++        CopyA(p.hotkeyClickThrough, sizeof(p.hotkeyClickThrough), value);
++    } else if (EqIA(key, "HotkeyNextPage")) {
++        CopyA(p.hotkeyNextPage, sizeof(p.hotkeyNextPage), value);
++    } else if (EqIA(key, "HotkeyPreviousPage")) {
++        CopyA(p.hotkeyPrevPage, sizeof(p.hotkeyPrevPage), value);
++    } else if (EqIA(key, "ResumeStealth")) {
++        p.resume = ParseBool(value, false);
++    } else if (EqIA(key, "StealthRect")) {
++        int x = 0;
++        int y = 0;
++        int dx = 0;
++        int dy = 0;
++        if (sscanf(value, "%d %d %d %d", &x, &y, &dx, &dy) == 4 && dx >= kMinDx && dy >= kMinDy) {
++            p.rect = Rect(x, y, dx, dy);
++        }
++    } else if (EqIA(key, "AttachedProcess")) {
++        SetWide(p.attachedProcess, dimof(p.attachedProcess), value);
++    } else if (EqIA(key, "AttachedClass")) {
++        SetWide(p.attachedClass, dimof(p.attachedClass), value);
++    } else if (EqIA(key, "AttachedTitle")) {
++        SetWide(p.attachedTitle, dimof(p.attachedTitle), value);
++    } else if (EqIA(key, "AnchorHorizontal")) {
++        p.readHorizontal = ParseAnchor(value, p.horizontal);
++    } else if (EqIA(key, "AnchorVertical")) {
++        p.readVertical = ParseAnchor(value, p.vertical);
++    }
++}
++
++void LoadStealthSettings() {
++    EnsureSettingsPath();
++    if (!gStealthSettingsPath[0]) {
++        return;
++    }
++    FILETIME time = SettingsFileTime();
++    char* data = ReadWholeFile(gStealthSettingsPath);
++    if (!data) {
++        return;
++    }
++    gSettingsFileTime = time;
++    gStealthPrefs.readHorizontal = false;
++    gStealthPrefs.readVertical = false;
++    char* s = data;
++    // skip a UTF-8 BOM
++    if ((u8)s[0] == 0xEF && (u8)s[1] == 0xBB && (u8)s[2] == 0xBF) {
++        s += 3;
++    }
++    while (*s) {
++        char* line = s;
++        char* end = strchr(s, '\n');
++        if (end) {
++            *end = 0;
++            s = end + 1;
++        } else {
++            s += strlen(s);
++        }
++        line = TrimA(line);
++        if (!*line || *line == '#') {
++            continue;
++        }
++        char* eq = strchr(line, '=');
++        if (!eq) {
++            continue;
++        }
++        *eq = 0;
++        ApplySetting(TrimA(line), TrimA(eq + 1));
++    }
++    free(data);
++    gStealthPrefs.hasAnchors = gStealthPrefs.readHorizontal && gStealthPrefs.readVertical;
++}
++
++void AppendBool(str::Str& out, const char* key, bool v) {
++    out.AppendFmt("%s = %s\r\n", key, v ? "true" : "false");
++}
++
++void AppendAnchor(str::Str& out, const char* key, const AxisAnchor& anchor) {
++    out.AppendFmt("%s = %s %d %d\r\n", key, AnchorModeName(anchor.mode), anchor.a, anchor.b);
++}
++
++void SaveStealthSettings() {
++    EnsureSettingsPath();
++    if (!gStealthSettingsPath[0] || !HasPermission(Perm::SavePreferences)) {
++        return;
++    }
++    const StealthPrefs& p = gStealthPrefs;
++    str::Str out;
++    out.Append("# SumatraPDF Stealth settings (UTF-8).\r\n");
++    out.Append("# Change them in Settings > Stealth Mode Settings... or in the menu of the reader.\r\n\r\n");
++    AppendBool(out, "ShowFrame", p.showFrame);
++    AppendBool(out, "AttachToWindow", p.attachToWindow);
++    AppendBool(out, "AlwaysOnTop", p.alwaysOnTop);
++    AppendBool(out, "ActivateOnClick", p.activateOnClick);
++    AppendBool(out, "ClickThrough", p.clickThrough);
++    AppendBool(out, "HideImages", p.hideImages);
++    AppendBool(out, "HideFromTaskbar", p.hideFromTaskbar);
++    out.AppendFmt("TextOpacity = %d\r\n", p.textOpacity);
++    out.AppendFmt("BackgroundOpacity = %d\r\n", p.backgroundOpacity);
++    out.Append("# global shortcuts like Ctrl+Alt+S or Ctrl+Shift+F8; empty for none\r\n");
++    out.AppendFmt("HotkeyToggleStealth = %s\r\n", p.hotkeyToggle);
++    out.AppendFmt("HotkeyHide = %s\r\n", p.hotkeyHide);
++    out.AppendFmt("HotkeyClickThrough = %s\r\n", p.hotkeyClickThrough);
++    out.AppendFmt("HotkeyNextPage = %s\r\n", p.hotkeyNextPage);
++    out.AppendFmt("HotkeyPreviousPage = %s\r\n\r\n", p.hotkeyPrevPage);
++    out.Append("# kept by the program\r\n");
++    AppendBool(out, "ResumeStealth", p.resume);
++    out.AppendFmt("StealthRect = %d %d %d %d\r\n", p.rect.x, p.rect.y, p.rect.dx, p.rect.dy);
++    out.AppendFmt("AttachedProcess = %s\r\n", ToUtf8Temp(p.attachedProcess));
++    out.AppendFmt("AttachedClass = %s\r\n", ToUtf8Temp(p.attachedClass));
++    out.AppendFmt("AttachedTitle = %s\r\n", ToUtf8Temp(p.attachedTitle));
++    if (p.hasAnchors) {
++        AppendAnchor(out, "AnchorHorizontal", p.horizontal);
++        AppendAnchor(out, "AnchorVertical", p.vertical);
++    }
++    if (WriteWholeFile(gStealthSettingsPath, out.Get(), (size_t)out.Size())) {
++        gSettingsFileTime = SettingsFileTime();
++    }
++}
++
++// whether the settings file was changed since it was last read or saved, as by an editor
++bool SettingsFileChanged() {
++    EnsureSettingsPath();
++    FILETIME time = SettingsFileTime();
++    if (time.dwLowDateTime == 0 && time.dwHighDateTime == 0) {
++        return false;
++    }
++    return CompareFileTime(&time, &gSettingsFileTime) != 0;
++}
++
++// ----- windows of other programs -----
++
++bool IsCloaked(HWND hwnd) {
++    DWORD cloaked = 0;
++    return SUCCEEDED(dwm::GetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0;
++}
++
++// the visible frame, without the invisible resize borders of Windows 10 and 11
++Rect FrameBounds(HWND hwnd) {
++    RECT r{};
++    if (SUCCEEDED(dwm::GetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof(r)))) {
++        return Rect(r);
++    }
++    GetWindowRect(hwnd, &r);
++    return Rect(r);
++}
++
++bool IsOnSomeMonitor(Rect r) {
++    RECT rc = {r.x, r.y, r.x + r.dx, r.y + r.dy};
++    return MonitorFromRect(&rc, MONITOR_DEFAULTTONULL) != nullptr;
++}
++
++DWORD ProcessIdOf(HWND hwnd) {
++    DWORD pid = 0;
++    GetWindowThreadProcessId(hwnd, &pid);
++    return pid;
++}
++
++void ProcessNameOf(DWORD pid, WCHAR* out, size_t cch) {
++    out[0] = 0;
++    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
++    if (!h) {
++        return;
++    }
++    WCHAR path[MAX_PATH] = {};
++    DWORD size = dimof(path);
++    if (QueryFullProcessImageNameW(h, 0, path, &size)) {
++        const WCHAR* name = path;
++        for (const WCHAR* c = path; *c; c++) {
++            if (*c == L'\\' || *c == L'/') {
++                name = c + 1;
++            }
++        }
++        CopyW(out, cch, name);
++    }
++    CloseHandle(h);
++}
++
++bool IsShellClass(const WCHAR* cls) {
++    return wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 || wcscmp(cls, L"Shell_TrayWnd") == 0 ||
++           wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0;
++}
++
++struct BelowSearch {
++    POINT pt{};
++    DWORD ownPid = 0;
++    HWND found = nullptr;
++};
++
++BOOL CALLBACK FindWindowBelowProc(HWND hwnd, LPARAM lp) {
++    BelowSearch* search = (BelowSearch*)lp;
++    if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || IsCloaked(hwnd) || ProcessIdOf(hwnd) == search->ownPid) {
++        return TRUE;
++    }
++    LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
++    if (exStyle & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) {
++        return TRUE;
++    }
++    Rect r = FrameBounds(hwnd);
++    if (r.dx < 80 || r.dy < 40 || !r.Contains(Point(search->pt.x, search->pt.y))) {
++        return TRUE;
++    }
++    WCHAR cls[256] = {};
++    GetClassNameW(hwnd, cls, dimof(cls));
++    // the desktop and the taskbars: a reader over them is not attached to anything
++    search->found = IsShellClass(cls) ? nullptr : hwnd;
++    return FALSE;
++}
++
++HWND WindowBelow(POINT pt) {
++    BelowSearch search;
++    search.pt = pt;
++    search.ownPid = GetCurrentProcessId();
++    EnumWindows(FindWindowBelowProc, (LPARAM)&search);
++    return search.found;
++}
++
++bool IsHexDigitW(WCHAR c) {
++    return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f') || (c >= L'A' && c <= L'F');
++}
++
++// Windows Forms and WPF put a per-run id into their window class names
++// (WindowsForms10.Window.8.app.0.2cd8d6_r13_ad1, HwndWrapper[App.exe;;<guid>]); the family is the
++// class name without it, which stays the same when the program runs again.
++void ClassFamily(const WCHAR* cls, WCHAR* out, size_t cch) {
++    size_t o = 0;
++    size_t n = wcslen(cls);
++    size_t limit = n;
++    if (n > 0 && cls[n - 1] == L']') {
++        const WCHAR* open = wcschr(cls, L'[');
++        if (open) {
++            limit = (size_t)(open - cls) + 1;
++        }
++    }
++    for (size_t i = 0; i < limit && o + 2 < cch;) {
++        size_t run = 0;
++        while (i + run < limit && IsHexDigitW(cls[i + run])) {
++            run++;
++        }
++        bool allDigits = true;
++        for (size_t k = 0; k < run; k++) {
++            if (cls[i + k] < L'0' || cls[i + k] > L'9') {
++                allDigits = false;
++            }
++        }
++        if (run >= 5 || (run > 0 && allDigits)) {
++            out[o++] = L'#';
++            i += run;
++            continue;
++        }
++        out[o++] = cls[i++];
++    }
++    if (limit < n && o + 1 < cch) {
++        out[o++] = L']';
++    }
++    out[o] = 0;
++}
++
++int MatchScore(HWND hwnd, const WCHAR* wantedClass, const WCHAR* wantedTitle) {
++    WCHAR cls[256] = {};
++    WCHAR title[512] = {};
++    GetClassNameW(hwnd, cls, dimof(cls));
++    GetWindowTextW(hwnd, title, dimof(title));
++    int score = 0;
++    if (wantedClass[0] && wcscmp(cls, wantedClass) == 0) {
++        score = 2;
++    } else if (wantedClass[0]) {
++        WCHAR a[256];
++        WCHAR b[256];
++        ClassFamily(cls, a, dimof(a));
++        ClassFamily(wantedClass, b, dimof(b));
++        if (wcscmp(a, b) == 0) {
++            score = 1;
++        }
++    }
++    if (score > 0 && title[0] && wcscmp(title, wantedTitle) == 0) {
++        score += 1;
++    } else if (score == 0 && title[0] && wcscmp(title, wantedTitle) == 0) {
++        score = 1;
++    }
++    return score;
++}
++
++struct IdentitySearch {
++    const WCHAR* process = nullptr;
++    const WCHAR* cls = nullptr;
++    const WCHAR* title = nullptr;
++    DWORD ownPid = 0;
++    HWND foreground = nullptr;
++    HWND best = nullptr;
++    int bestScore = 0;
++};
++
++BOOL CALLBACK FindByIdentityProc(HWND hwnd, LPARAM lp) {
++    IdentitySearch* search = (IdentitySearch*)lp;
++    if (!IsWindowVisible(hwnd)) {
++        return TRUE;
++    }
++    int score = MatchScore(hwnd, search->cls, search->title);
++    if (score == 0 || score + 1 <= search->bestScore) {
++        return TRUE;
++    }
++    DWORD pid = ProcessIdOf(hwnd);
++    if (pid == search->ownPid) {
++        return TRUE;
++    }
++    WCHAR name[MAX_PATH] = {};
++    ProcessNameOf(pid, name, dimof(name));
++    if (_wcsicmp(name, search->process) != 0) {
++        return TRUE;
++    }
++    if (hwnd == search->foreground) {
++        score += 1;
++    }
++    if (score > search->bestScore) {
++        search->best = hwnd;
++        search->bestScore = score;
++    }
++    return TRUE;
++}
++
++// a window that matches a remembered one: same program and the same window class or title
++HWND FindByIdentity(const WCHAR* process, const WCHAR* cls, const WCHAR* title) {
++    if (!process || !process[0]) {
++        return nullptr;
++    }
++    IdentitySearch search;
++    search.process = process;
++    search.cls = cls;
++    search.title = title;
++    search.ownPid = GetCurrentProcessId();
++    search.foreground = GetForegroundWindow();
++    EnumWindows(FindByIdentityProc, (LPARAM)&search);
++    return search.best;
++}
++
++// whether `upper` lies right above `lower` in the z-order: only hidden or cloaked windows and
++// windows of this program may lie between them
++bool IsDirectlyAbove(HWND upper, HWND lower) {
++    DWORD ownPid = GetCurrentProcessId();
++    HWND current = lower;
++    // GetWindow loops can run forever while windows are being destroyed, hence the limit
++    for (int steps = 0; steps < 5000; steps++) {
++        current = GetWindow(current, GW_HWNDPREV);
++        if (!current) {
++            return false;
++        }
++        if (current == upper) {
++            return true;
++        }
++        if (!IsWindowVisible(current) || IsCloaked(current) || ProcessIdOf(current) == ownPid) {
++            continue;
++        }
++        return false;
++    }
++    return false;
++}
++
++// ----- the stealth window -----
++
++void ForgetClosedWindow();
++
++// the frame of the window in stealth mode, if any
++HWND StealthFrame() {
++    ForgetClosedWindow();
++    return gStealth.win ? gStealth.win->hwndFrame : nullptr;
++}
++
++int TextAlpha() {
++    return Clamp(gStealthPrefs.textOpacity, 10, 100) * 255 / 100;
++}
++
++int BackgroundAlpha() {
++    // never 0: fully transparent pixels of a layered window would let the mouse wheel through to
++    // the window below
++    return std::max(1, Clamp(gStealthPrefs.backgroundOpacity, 0, 100) * 255 / 100);
++}
++
++// the client area of the frame on the screen: the canvas, which shows the document, fills it in
++// stealth mode
++Rect ContentRect(HWND hwnd) {
++    RECT rc{};
++    GetClientRect(hwnd, &rc);
++    // with two points, MapWindowPoints() also handles a mirrored (right-to-left) window
++    MapWindowPoints(hwnd, HWND_DESKTOP, (POINT*)&rc, 2);
++    return Rect(rc);
++}
++
++// moves and sizes the frame so that its client area is at r on the screen
++void PlaceContent(HWND hwnd, Rect r) {
++    Rect w = WindowRect(hwnd);
++    Rect c = ContentRect(hwnd);
++    int left = c.x - w.x;
++    int top = c.y - w.y;
++    int right = w.x + w.dx - (c.x + c.dx);
++    int bottom = w.y + w.dy - (c.y + c.dy);
++    Rect wanted(r.x - left, r.y - top, r.dx + left + right, r.dy + top + bottom);
++    if (wanted != w) {
++        SetWindowPos(hwnd, nullptr, wanted.x, wanted.y, wanted.dx, wanted.dy, SWP_NOZORDER | SWP_NOACTIVATE);
++    }
++}
++
++// Whether the frame is visible or disabled (as by a dialog it owns) is left as it is: ShowWindow()
++// shows it, which a WS_VISIBLE set here would turn into a window that is visible only in name.
++constexpr LONG_PTR kStyleKept = WS_VISIBLE | WS_DISABLED;
++
++LONG_PTR StealthStyle(HWND hwnd, bool framed) {
++    LONG_PTR style = gStealth.savedStyle & ~(kStyleKept | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX |
++                                             WS_MAXIMIZEBOX | WS_MAXIMIZE | WS_MINIMIZE);
++    style |= GetWindowLongPtrW(hwnd, GWL_STYLE) & kStyleKept;
++    if (framed) {
++        // no maximize box: the reader keeps the size it has over the window it is attached to; a
++        // reader without a taskbar button could not be brought back from the minimized state
++        style |= WS_CAPTION | WS_THICKFRAME | WS_SYSMENU;
++        if (!gStealthPrefs.hideFromTaskbar) {
++            style |= WS_MINIMIZEBOX;
++        }
++    }
++    return style;
++}
++
++void ApplyExStyle() {
++    HWND hwnd = StealthFrame();
++    if (!hwnd) {
++        return;
++    }
++    const StealthPrefs& p = gStealthPrefs;
++    LONG_PTR ex = gStealth.savedExStyle &
++                  ~(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_APPWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
++    if (!gStealth.framed) {
++        ex |= WS_EX_LAYERED;
++        if (p.hideFromTaskbar) {
++            ex |= WS_EX_TOOLWINDOW;
++        }
++        // only a layered window lets the clicks through
++        if (p.clickThrough) {
++            ex |= WS_EX_TRANSPARENT;
++        }
++    }
++    if (!p.hideFromTaskbar) {
++        // a window that is not activated, or that is owned, has no taskbar button without it
++        ex |= WS_EX_APPWINDOW;
++    }
++    if (!p.activateOnClick) {
++        ex |= WS_EX_NOACTIVATE;
++    }
++    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
++}
++
++// topmost only while not attached: an attached reader stays right above its window instead
++void ApplyTopmost() {
++    HWND hwnd = StealthFrame();
++    if (!hwnd) {
++        return;
++    }
++    bool wanted = gStealthPrefs.alwaysOnTop && !gAttach.active;
++    bool isTopmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
++    if (wanted != isTopmost) {
++        SetWindowPos(hwnd, wanted ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
++                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
++    }
++}
++
++void ShowStealthFrame(bool show) {
++    HWND hwnd = StealthFrame();
++    if (!hwnd) {
++        return;
++    }
++    bool visible = IsWindowVisible(hwnd) != FALSE;
++    if (show && !visible) {
++        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
++        // what changed while it was hidden, as a page turned by a hotkey
++        StealthPaintCanvas(gStealth.win);
++    } else if (!show && visible) {
++        ShowWindow(hwnd, SW_HIDE);
++    }
++}
++
++void EnsureStealthWindow();
++
++// A hidden window that owns the reader with a frame and without a taskbar button: an owned window
++// has no taskbar button, and a frame cannot be combined with WS_EX_TOOLWINDOW without becoming a
++// tool window frame.
++HWND HiddenOwner() {
++    if (!gHiddenOwner) {
++        EnsureStealthWindow();
++        gHiddenOwner = CreateWindowExW(WS_EX_TOOLWINDOW, L"SUMATRA_PDF_STEALTH", L"", WS_POPUP, 0, 0, 0, 0, nullptr,
++                                       nullptr, GetModuleHandleW(nullptr), nullptr);
++    }
++    return gHiddenOwner;
++}
++
++// The reader is an owned window of the window it is attached to, except while that window is
++// closed and while the user has hidden the reader (restoring the window would show it again).
++void UpdateOwner() {
++    HWND hwnd = StealthFrame();
++    if (!hwnd) {
++        return;
++    }
++    HWND wanted = nullptr;
++    if (gAttach.active && !gAttach.lost && !gStealth.hiddenByUser) {
++        wanted = gAttach.target;
++    } else if (gStealth.framed && gStealthPrefs.hideFromTaskbar) {
++        wanted = HiddenOwner();
++    }
++    if (GetWindow(hwnd, GW_OWNER) != wanted) {
++        SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, (LONG_PTR)wanted);
++    }
++}
++
++// With a window frame, DWM composes the client area with the alpha of its pixels while "blur
++// behind" is on for an empty region, which blurs nothing.
++void SetPerPixelAlpha(HWND hwnd, bool enable) {
++    typedef HRESULT(WINAPI * EnableBlurBehindFn)(HWND, const DWM_BLURBEHIND*);
++    HMODULE dll = GetModuleHandleW(L"dwmapi.dll");
++    EnableBlurBehindFn enableBlurBehind =
++        dll ? (EnableBlurBehindFn)(void*)GetProcAddress(dll, "DwmEnableBlurBehindWindow") : nullptr;
++    if (!enableBlurBehind) {
++        return;
++    }
++    DWM_BLURBEHIND bb{};
++    bb.dwFlags = DWM_BB_ENABLE;
++    bb.fEnable = enable ? TRUE : FALSE;
++    HRGN empty = nullptr;
++    if (enable) {
++        empty = CreateRectRgn(0, 0, -1, -1);
++        bb.dwFlags |= DWM_BB_BLURREGION;
++        bb.hRgnBlur = empty;
++    }
++    enableBlurBehind(hwnd, &bb);
++    if (empty) {
++        DeleteObject(empty);
++    }
++}
++
++void SyncToTarget(bool raise);
++
++// Gives the frame the presentation StealthPrefs::showFrame asks for, with the document at
++// `content` on the screen: a layered window without frame, or a window with a normal frame.
++void ApplyPresentation(Rect content, bool show) {
++    MainWindow* win = gStealth.win;
++    HWND hwnd = win->hwndFrame;
++    // hidden while the styles change, so that the taskbar takes them into account
++    ShowWindow(hwnd, SW_HIDE);
++    gStealth.framed = gStealthPrefs.showFrame;
++    SetWindowLongPtrW(hwnd, GWL_STYLE, StealthStyle(hwnd, gStealth.framed));
++    ApplyExStyle();
++    UpdateOwner();
++    // no frame extended into the client area, as for tabs in the title bar (Caption.cpp)
++    MARGINS margins{};
++    dwm::ExtendFrameIntoClientArea(hwnd, &margins);
++    win->extendedFrameHeight = 0;
++    SetPerPixelAlpha(hwnd, gStealth.framed);
++    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
++                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
++    PlaceContent(hwnd, content);
++    ApplyTopmost();
++    RelayoutWindow(win);
++    if (show) {
++        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
++        // the canvas was laid out while the frame was hidden; a layered window also stays invisible
++        // until its first UpdateLayeredWindow(), done by painting
++        StealthPaintCanvas(win);
++    }
++}
++
++// applies a changed window frame or taskbar setting to the reader, which stays where it is
++void ReapplyPresentation() {
++    HWND hwnd = StealthFrame();
++    if (!hwnd) {
++        return;
++    }
++    if (IsIconic(hwnd)) {
++        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
++    }
++    bool visible = IsWindowVisible(hwnd) != FALSE;
++    Rect content = ContentRect(hwnd);
++    if (content.dx < kMinDx || content.dy < kMinDy || !IsOnSomeMonitor(content)) {
++        content = gStealthPrefs.rect;
++    }
++    ApplyPresentation(content, visible);
++    SyncToTarget(true);
++}
++
++void RaiseAboveTarget() {
++    HWND hwnd = StealthFrame();
++    if (!hwnd || !gAttach.active || gAttach.lost || !IsWindowVisible(hwnd) || IsIconic(hwnd)) {
++        return;
++    }
++    if (IsDirectlyAbove(hwnd, gAttach.target)) {
++        return;
++    }
++    HWND above = GetWindow(gAttach.target, GW_HWNDPREV);
++    if (above == hwnd) {
++        return;
++    }
++    SetWindowPos(hwnd, above ? above : HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
++}
++
++void RememberAttachment() {
++    StealthPrefs& p = gStealthPrefs;
++    CopyW(p.attachedProcess, dimof(p.attachedProcess), gAttach.processName);
++    CopyW(p.attachedClass, dimof(p.attachedClass), gAttach.className);
++    CopyW(p.attachedTitle, dimof(p.attachedTitle), gAttach.title);
++    p.hasAnchors = true;
++    p.horizontal = gAttach.horizontal;
++    p.vertical = gAttach.vertical;
++}
++
++void ForgetAttachment() {
++    StealthPrefs& p = gStealthPrefs;
++    p.attachedProcess[0] = 0;
++    p.attachedClass[0] = 0;
++    p.attachedTitle[0] = 0;
++    p.hasAnchors = false;
++}
++
++void Unhook() {
++    for (int i = 0; i < gAttach.hookCount; i++) {
++        UnhookWinEvent(gAttach.hooks[i]);
++    }
++    gAttach.hookCount = 0;
++}
++
++void TargetLost();
++
++void SyncToTarget(bool raise) {
++    HWND hwnd = StealthFrame();
++    if (!hwnd || !gAttach.active || gAttach.lost) {
++        return;
++    }
++    HWND target = gAttach.target;
++    if (!IsWindow(target)) {
++        TargetLost();
++        return;
++    }
++    // the user moves the reader by its frame, or has minimized it
++    if (gStealth.userMoving || IsIconic(hwnd)) {
++        return;
++    }
++    Rect t = FrameBounds(target);
++    // A minimized window lies far off the screen, at -32000. While it is being minimized or restored,
++    // IsIconic() may already say otherwise: the reader would follow it there.
++    bool visible = IsWindowVisible(target) && !IsIconic(target) && !IsCloaked(target) && IsOnSomeMonitor(t);
++    if (visible) {
++        int x = 0;
++        int dx = 0;
++        int y = 0;
++        int dy = 0;
++        PlaceAxis(gAttach.horizontal, t.x, t.dx, kMinDx, x, dx);
++        PlaceAxis(gAttach.vertical, t.y, t.dy, kMinDy, y, dy);
++        PlaceContent(hwnd, Rect(x, y, dx, dy));
++    }
++    bool shouldShow = visible && !gStealth.hiddenByUser;
++    bool wasVisible = IsWindowVisible(hwnd) != FALSE;
++    ShowStealthFrame(shouldShow);
++    if (shouldShow && (raise || !wasVisible)) {
++        RaiseAboveTarget();
++    }
++}
++
++void CALLBACK OnTargetEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD) {
++    if (!gAttach.active || gAttach.lost || !gStealth.win) {
++        return;
++    }
++    if (event == EVENT_SYSTEM_FOREGROUND) {
++        // an owned reader is raised by Windows together with its window; this covers the rest
++        RaiseAboveTarget();
++        return;
++    }
++    if (hwnd != gAttach.target || idObject != OBJID_WINDOW || idChild != CHILDID_SELF) {
++        return;
++    }
++    if (event == EVENT_OBJECT_DESTROY) {
++        TargetLost();
++        return;
++    }
++    SyncToTarget(event != EVENT_OBJECT_LOCATIONCHANGE);
++}
++
++void Hook(DWORD eventMin, DWORD eventMax, DWORD pid) {
++    if (gAttach.hookCount >= (int)dimof(gAttach.hooks)) {
++        return;
++    }
++    HWINEVENTHOOK h = SetWinEventHook(eventMin, eventMax, nullptr, OnTargetEvent, pid, 0,
++                                      WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
++    if (h) {
++        gAttach.hooks[gAttach.hookCount++] = h;
++    }
++}
++
++void WatchTarget() {
++    Unhook();
++    DWORD pid = gAttach.processId;
++    Hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0);
++    Hook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, pid);
++    Hook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, pid);
++    Hook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, pid);
++    Hook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, pid);
++    Hook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, pid);
++}
++
++void SetTarget(HWND target) {
++    gAttach.target = target;
++    gAttach.processId = ProcessIdOf(target);
++    ProcessNameOf(gAttach.processId, gAttach.processName, dimof(gAttach.processName));
++    GetClassNameW(target, gAttach.className, dimof(gAttach.className));
++    GetWindowTextW(target, gAttach.title, dimof(gAttach.title));
++}
++
++void StartAttachment(HWND target, const AxisAnchor& horizontal, const AxisAnchor& vertical) {
++    SetTarget(target);
++    gAttach.horizontal = horizontal;
++    gAttach.vertical = vertical;
++    gAttach.active = true;
++    gAttach.lost = false;
++    gStealth.pendingAttach = false;
++    WatchTarget();
++    ApplyTopmost();
++    UpdateOwner();
++    SyncToTarget(true);
++    RememberAttachment();
++    SaveStealthSettings();
++}
++
++void Detach() {
++    Unhook();
++    bool wasActive = gAttach.active;
++    gAttach.active = false;
++    gAttach.lost = false;
++    gAttach.target = nullptr;
++    gStealth.pendingAttach = false;
++    UpdateOwner();
++    if (wasActive && StealthFrame()) {
++        ApplyTopmost();
++        ShowStealthFrame(!gStealth.hiddenByUser);
++    }
++    ForgetAttachment();
++}
++
++void TargetLost() {
++    if (!gAttach.active || gAttach.lost) {
++        return;
++    }
++    Unhook();
++    gAttach.lost = true;
++    UpdateOwner();
++    ShowStealthFrame(false);
++}
++
++// attaches the reader to the window below the center of the document; detaches it when there is
++// none
++bool AttachToWindowBelow() {
++    HWND hwnd = StealthFrame();
++    if (!hwnd) {
++        return false;
++    }
++    Rect r = ContentRect(hwnd);
++    POINT center = {r.x + r.dx / 2, r.y + r.dy / 2};
++    HWND target = WindowBelow(center);
++    if (!target) {
++        Detach();
++        SaveStealthSettings();
++        return false;
++    }
++    Rect t = FrameBounds(target);
++    StartAttachment(target, ComputeAxis(r.x, r.dx, t.x, t.dx), ComputeAxis(r.y, r.dy, t.y, t.dy));
++    return true;
++}
++
++// The user has moved or resized the reader by its frame: an attached reader is attached to the
++// window below its new place.
++void ReaderMovedByUser() {
++    HWND hwnd = StealthFrame();
++    if (!hwnd || IsIconic(hwnd)) {
++        return;
++    }
++    Rect r = ContentRect(hwnd);
++    if (r.dx >= kMinDx && r.dy >= kMinDy && IsOnSomeMonitor(r)) {
++        gStealthPrefs.rect = r;
++    }
++    if (gAttach.active || gStealth.pendingAttach || gStealthPrefs.attachToWindow) {
++        AttachToWindowBelow();
++    } else {
++        SaveStealthSettings();
++    }
++}
++
++void ReloadChangedSettings();
++
++// runs every second in stealth mode: catches up with missed window events, finds the window again
++// after its program was reopened and remembers where the reader is
++void StealthTick() {
++    HWND hwnd = StealthFrame();
++    if (!hwnd) {
++        return;
++    }
++    if (!gStealth.win->AsFixed()) {
++        // the tab now shows something other than pages, which the transparent window cannot show
++        StealthExit(gStealth.win);
++        return;
++    }
++    if (gStealth.userMoving || IsIconic(hwnd)) {
++        return;
++    }
++    // applies the settings file when it was edited
++    ReloadChangedSettings();
++    if (!StealthFrame()) {
++        return;
++    }
++    if (gAttach.active && !gAttach.lost) {
++        SyncToTarget(true);
++    } else if (gAttach.active || gStealth.pendingAttach) {
++        const StealthPrefs& p = gStealthPrefs;
++        const WCHAR* process = gAttach.active ? gAttach.processName : p.attachedProcess;
++        const WCHAR* cls = gAttach.active ? gAttach.className : p.attachedClass;
++        const WCHAR* title = gAttach.active ? gAttach.title : p.attachedTitle;
++        HWND found = FindByIdentity(process, cls, title);
++        if (found) {
++            AxisAnchor h = gAttach.active ? gAttach.horizontal : p.horizontal;
++            AxisAnchor v = gAttach.active ? gAttach.vertical : p.vertical;
++            StartAttachment(found, h, v);
++        }
++    }
++    if (IsWindowVisible(hwnd)) {
++        Rect r = ContentRect(hwnd);
++        if (r != gStealthPrefs.rect && r.dx >= kMinDx && r.dy >= kMinDy && IsOnSomeMonitor(r)) {
++            gStealthPrefs.rect = r;
++            SaveStealthSettings();
++        }
++    }
++}
++
++// ----- transparent presentation -----
++
++void FreeLayer() {
++    if (gLayer.dc) {
++        SelectObject(gLayer.dc, gLayer.prevBmp);
++        DeleteDC(gLayer.dc);
++    }
++    if (gLayer.bmp) {
++        DeleteObject(gLayer.bmp);
++    }
++    gLayer = LayerBuffer{};
++}
++
++void ForgetSidebar();
++
++// Forgets the window in stealth mode once it was closed, as with the close button of its frame
++// while other windows stay open.
++void ForgetClosedWindow() {
++    MainWindow* win = gStealth.win;
++    if (!win || (IsMainWindowValid(win) && win->isStealth)) {
++        return;
++    }
++    Unhook();
++    gAttach.active = false;
++    gAttach.lost = false;
++    gAttach.target = nullptr;
++    if (gStealthHwnd) {
++        KillTimer(gStealthHwnd, kTimerId);
++    }
++    gStealth = StealthState{};
++    FreeLayer();
++    ForgetSidebar();
++}
++
++bool EnsureLayer(int dx, int dy) {
++    if (gLayer.bmp && gLayer.dx == dx && gLayer.dy == dy) {
++        return true;
++    }
++    FreeLayer();
++    BITMAPINFO bmi{};
++    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
++    bmi.bmiHeader.biWidth = dx;
++    bmi.bmiHeader.biHeight = -dy; // top-down
++    bmi.bmiHeader.biPlanes = 1;
++    bmi.bmiHeader.biBitCount = 32;
++    bmi.bmiHeader.biCompression = BI_RGB;
++    void* bits = nullptr;
++    HDC screen = GetDC(nullptr);
++    gLayer.bmp = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
++    gLayer.dc = CreateCompatibleDC(screen);
++    ReleaseDC(nullptr, screen);
++    if (!gLayer.bmp || !gLayer.dc || !bits) {
++        FreeLayer();
++        return false;
++    }
++    gLayer.prevBmp = SelectObject(gLayer.dc, gLayer.bmp);
++    gLayer.bits = (u32*)bits;
++    gLayer.dx = dx;
++    gLayer.dy = dy;
++    return true;
++}
++
++// a premultiplied pixel made `constAlpha` / 255 as opaque
++u32 FadePixel(u32 px, int constAlpha) {
++    if (constAlpha >= 255) {
++        return px;
++    }
++    u32 out = 0;
++    for (int shift = 0; shift < 32; shift += 8) {
++        u32 v = (px >> shift) & 0xff;
++        out |= (v * (u32)constAlpha / 255) << shift;
++    }
++    return out;
++}
++
++// Turns pixels painted over the background color `bg` into premultiplied ARGB over a background of
++// that color with alpha `bgAlpha`. Each pixel gets the smallest alpha that explains it as a color
++// blended over the background, so anti-aliased text edges stay smooth over any window. All of it
++// is then made `constAlpha` / 255 as opaque.
++void ConvertToLayer(u32* px, size_t n, COLORREF bg, int bgAlpha, int constAlpha) {
++    int bgc[3] = {GetRValue(bg), GetGValue(bg), GetBValue(bg)};
++    int bgPre[3];
++    for (int k = 0; k < 3; k++) {
++        bgPre[k] = bgc[k] * bgAlpha / 255;
++    }
++    u32 rawBg = ((u32)bgc[0] << 16) | ((u32)bgc[1] << 8) | (u32)bgc[2];
++    u32 bgPixel = ((u32)bgAlpha << 24) | ((u32)bgPre[0] << 16) | ((u32)bgPre[1] << 8) | (u32)bgPre[2];
++    bgPixel = FadePixel(bgPixel, constAlpha);
++    for (size_t i = 0; i < n; i++) {
++        u32 c = px[i] & 0xffffff;
++        if (c == rawBg) {
++            px[i] = bgPixel;
++            continue;
++        }
++        int ch[3] = {(int)((c >> 16) & 0xff), (int)((c >> 8) & 0xff), (int)(c & 0xff)};
++        int a = 0;
++        for (int k = 0; k < 3; k++) {
++            int d = ch[k] - bgc[k];
++            int range = d >= 0 ? 255 - bgc[k] : bgc[k];
++            if (range > 0) {
++                int ak = (d >= 0 ? d : -d) * 255 / range;
++                if (ak > a) {
++                    a = ak;
++                }
++            }
++        }
++        if (a <= 0) {
++            px[i] = bgPixel;
++            continue;
++        }
++        int rest = 255 - a;
++        int alpha = a + rest * bgAlpha / 255;
++        int out[3] = {};
++        for (int k = 0; k < 3; k++) {
++            // the content's premultiplied color, then the background seen through it
++            int s = ch[k] - rest * bgc[k] / 255;
++            if (s < 0) {
++                s = 0;
++            }
++            if (s > a) {
++                s = a;
++            }
++            int v = s + rest * bgPre[k] / 255;
++            out[k] = v > alpha ? alpha : v;
++        }
++        u32 pixel = ((u32)alpha << 24) | ((u32)out[0] << 16) | ((u32)out[1] << 8) | (u32)out[2];
++        px[i] = FadePixel(pixel, constAlpha);
++    }
++}
++
++// ----- hidden window for hotkeys and the timer -----
++
++void OnStealthHotkey(int id);
++
++LRESULT CALLBACK StealthWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
++    if (msg == WM_HOTKEY) {
++        OnStealthHotkey((int)wp);
++        return 0;
++    }
++    if (msg == WM_TIMER && wp == kTimerId) {
++        StealthTick();
++        return 0;
++    }
++    return DefWindowProcW(hwnd, msg, wp, lp);
++}
++
++void EnsureStealthWindow() {
++    if (gStealthHwnd) {
++        return;
++    }
++    WNDCLASSEXW wc{};
++    wc.cbSize = sizeof(wc);
++    wc.lpfnWndProc = StealthWndProc;
++    wc.hInstance = GetModuleHandleW(nullptr);
++    wc.lpszClassName = L"SUMATRA_PDF_STEALTH";
++    RegisterClassExW(&wc);
++    gStealthHwnd = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance,
++                                   nullptr);
++}
++
++MainWindow* HotkeyWindow() {
++    if (StealthFrame()) {
++        return gStealth.win;
++    }
++    MainWindow* win = FindMainWindowByHwnd(GetForegroundWindow());
++    if (win) {
++        return win;
++    }
++    for (MainWindow* w : gWindows) {
++        return w;
++    }
++    return nullptr;
++}
++
++void SetHiddenByUser(bool hidden) {
++    gStealth.hiddenByUser = hidden;
++    // not owned while hidden, so restoring its window does not bring the reader back
++    UpdateOwner();
++    if (hidden) {
++        ShowStealthFrame(false);
++        return;
++    }
++    HWND hwnd = StealthFrame();
++    if (hwnd && IsIconic(hwnd)) {
++        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
++    }
++    if (gAttach.active) {
++        SyncToTarget(true);
++    } else {
++        ShowStealthFrame(true);
++    }
++}
++
++void ToggleClickThrough() {
++    // only a reader without a frame lets the clicks through
++    if (gStealthPrefs.showFrame) {
++        return;
++    }
++    gStealthPrefs.clickThrough = !gStealthPrefs.clickThrough;
++    ApplyExStyle();
++    SaveStealthSettings();
++}
++
++void ApplyHideImages() {
++    if (gStealthHideImages == gStealthPrefs.hideImages) {
++        return;
++    }
++    gStealthHideImages = gStealthPrefs.hideImages;
++    for (MainWindow* w : gWindows) {
++        MainWindowRerender(w, true);
++    }
++}
++
++void RebuildMenus() {
++    for (MainWindow* w : gWindows) {
++        RebuildMenuBarForWindow(w);
++    }
++}
++
++// applies the settings that differ from `old`, except the hotkeys, and saves them
++void ApplyChangedSettings(const StealthPrefs& old) {
++    const StealthPrefs& p = gStealthPrefs;
++    ApplyHideImages();
++    if (StealthFrame()) {
++        if (p.showFrame != old.showFrame || p.hideFromTaskbar != old.hideFromTaskbar) {
++            ReapplyPresentation();
++        } else {
++            ApplyExStyle();
++            UpdateOwner();
++            ApplyTopmost();
++        }
++        if (p.attachToWindow != old.attachToWindow) {
++            if (p.attachToWindow) {
++                AttachToWindowBelow();
++            } else {
++                Detach();
++            }
++        }
++        if (IsWindowVisible(gStealth.win->hwndFrame)) {
++            StealthPaintCanvas(gStealth.win);
++        }
++    }
++    SaveStealthSettings();
++    // the menus show the hotkeys
++    RebuildMenus();
++}
++
++// Applies the settings file again if it was edited since it was last read or saved, so that saving
++// does not undo the edit. The state kept by the program stays as it is.
++void ReloadChangedSettings() {
++    if (gSettingsDialogOpen || !SettingsFileChanged()) {
++        return;
++    }
++    StealthPrefs old = gStealthPrefs;
++    LoadStealthSettings();
++    StealthPrefs& p = gStealthPrefs;
++    p.resume = old.resume;
++    p.rect = old.rect;
++    CopyW(p.attachedProcess, dimof(p.attachedProcess), old.attachedProcess);
++    CopyW(p.attachedClass, dimof(p.attachedClass), old.attachedClass);
++    CopyW(p.attachedTitle, dimof(p.attachedTitle), old.attachedTitle);
++    p.hasAnchors = old.hasAnchors;
++    p.horizontal = old.horizontal;
++    p.vertical = old.vertical;
++    RegisterStealthHotkeys(p);
++    ApplyChangedSettings(old);
++}
++
++// ----- settings dialog -----
++
++enum {
++    kIdShowFrame = 1001,
++    kIdAttach,
++    kIdOnTop,
++    kIdActivate,
++    kIdClickThrough,
++    kIdHideTaskbar,
++    kIdHideImages,
++    kIdTextOpacity,
++    kIdTextOpacityValue,
++    kIdBackgroundOpacity,
++    kIdBackgroundOpacityValue,
++    // the hotkey controls, kIdHotkeyFirst + hotkey id - 1
++    kIdHotkeyFirst = 1020,
++};
++
++constexpr DWORD kIdStatic = (DWORD)-1;
++constexpr WORD kAtomButton = 0x0080;
++constexpr WORD kAtomStatic = 0x0082;
++
++// the values the hotkey controls were given, by hotkey id
++WORD gDialogHotkeys[kHotkeyCount + 1] = {};
++
++// A dialog template (DLGTEMPLATEEX followed by DLGITEMTEMPLATEEX items) built in memory, so that
++// its texts are the translations of the language SumatraPDF uses.
++struct DialogTemplate {
++    Vec<WORD> data;
++    size_t countPos = 0;
++    WORD count = 0;
++
++    void Word(WORD w) {
++        data.Append(w);
++    }
++    void Dword(DWORD d) {
++        Word(LOWORD(d));
++        Word(HIWORD(d));
++    }
++    void Text(const WCHAR* s) {
++        for (; s && *s; s++) {
++            Word((WORD)*s);
++        }
++        Word(0);
++    }
++    void Begin(DWORD style, DWORD exStyle, int dx, int dy, const WCHAR* title, int pointSize) {
++        Word(1);      // dlgVer
++        Word(0xFFFF); // signature
++        Dword(0);     // helpID
++        Dword(exStyle);
++        Dword(style);
++        countPos = data.size();
++        Word(0); // cDlgItems
++        Word(0);
++        Word(0);
++        Word((WORD)dx);
++        Word((WORD)dy);
++        Word(0); // menu
++        Word(0); // window class
++        Text(title);
++        Word((WORD)pointSize);
++        Word(FW_NORMAL);
++        Word(MAKEWORD(FALSE, DEFAULT_CHARSET)); // italic, charset
++        Text(L"MS Shell Dlg");
++    }
++    void Item(const WCHAR* cls, WORD atom, const WCHAR* text, DWORD style, DWORD exStyle, int x, int y, int dx,
++              int dy, DWORD id) {
++        // items are DWORD aligned
++        if (data.size() % 2) {
++            Word(0);
++        }
++        Dword(0); // helpID
++        Dword(exStyle);
++        Dword(style | WS_CHILD | WS_VISIBLE);
++        Word((WORD)x);
++        Word((WORD)y);
++        Word((WORD)dx);
++        Word((WORD)dy);
++        Dword(id);
++        if (cls) {
++            Text(cls);
++        } else {
++            Word(0xFFFF);
++            Word(atom);
++        }
++        Text(text);
++        Word(0); // no creation data
++        count++;
++    }
++    DLGTEMPLATE* Finish() {
++        data.at(countPos) = count;
++        return (DLGTEMPLATE*)data.LendData();
++    }
++};
++
++void AddGroup(DialogTemplate& t, const char* text, int x, int y, int dx, int dy) {
++    t.Item(nullptr, kAtomButton, TrW(text), BS_GROUPBOX, 0, x, y, dx, dy, kIdStatic);
++}
++
++void AddLabel(DialogTemplate& t, const char* text, int x, int y, int dx, int dy, DWORD id = kIdStatic) {
++    t.Item(nullptr, kAtomStatic, text ? TrW(text) : L"", SS_LEFT | SS_NOPREFIX, 0, x, y, dx, dy, id);
++}
++
++void AddCheckbox(DialogTemplate& t, const char* text, int y, DWORD id) {
++    t.Item(nullptr, kAtomButton, TrW(text), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 14, y, 272, 10, id);
++}
++
++void AddTrackbar(DialogTemplate& t, int y, DWORD id) {
++    t.Item(TRACKBAR_CLASSW, 0, L"", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP, 0, 86, y, 168, 15, id);
++}
++
++void AddHotkeyRow(DialogTemplate& t, const char* text, int y, int hotkeyId) {
++    AddLabel(t, text, 14, y + 2, 160, 9);
++    t.Item(HOTKEY_CLASSW, 0, L"", WS_TABSTOP, WS_EX_CLIENTEDGE, 178, y, 108, 12,
++           (DWORD)(kIdHotkeyFirst + hotkeyId - 1));
++}
++
++void BuildSettingsDialog(DialogTemplate& t) {
++    DWORD style = DS_SETFONT | DS_FIXEDSYS | DS_MODALFRAME | DS_SETFOREGROUND | WS_POPUP | WS_CAPTION | WS_SYSMENU;
++    DWORD exStyle = IsUIRtl() ? WS_EX_LAYOUTRTL : 0;
++    // the font size SumatraPDF uses for its dialogs, in points
++    int pointSize = IsAppFontSizeDefault() ? 8 : GetAppFontSize() * 72 / 96;
++    t.Begin(style, exStyle, 300, 320, TrW("Stealth Mode Settings"), pointSize);
++
++    AddGroup(t, "Reader window", 6, 6, 288, 107);
++    AddCheckbox(t, "Show a window frame (its title shows only SumatraPDF)", 19, kIdShowFrame);
++    AddCheckbox(t, "Attach to the window below the reader", 32, kIdAttach);
++    AddCheckbox(t, "Keep the reader on top while it is not attached", 45, kIdOnTop);
++    AddCheckbox(t, "Activate the reader when it is clicked", 58, kIdActivate);
++    AddCheckbox(t, "Click-through (only without a window frame)", 71, kIdClickThrough);
++    AddCheckbox(t, "Hide the taskbar button", 84, kIdHideTaskbar);
++    AddCheckbox(t, "Hide images", 97, kIdHideImages);
++
++    AddGroup(t, "Opacity", 6, 119, 288, 46);
++    AddLabel(t, "Text:", 14, 133, 70, 9);
++    AddTrackbar(t, 130, kIdTextOpacity);
++    AddLabel(t, nullptr, 258, 133, 30, 9, kIdTextOpacityValue);
++    AddLabel(t, "Background:", 14, 149, 70, 9);
++    AddTrackbar(t, 146, kIdBackgroundOpacity);
++    AddLabel(t, nullptr, 258, 149, 30, 9, kIdBackgroundOpacityValue);
++
++    AddGroup(t, "Global shortcuts", 6, 171, 288, 101);
++    AddHotkeyRow(t, "Enter or leave stealth mode:", 185, kHotkeyToggle);
++    AddHotkeyRow(t, "Show or hide the reader:", 200, kHotkeyHide);
++    AddHotkeyRow(t, "Click-through on or off:", 215, kHotkeyClickThrough);
++    AddHotkeyRow(t, "Next page:", 230, kHotkeyNextPage);
++    AddHotkeyRow(t, "Previous page:", 245, kHotkeyPrevPage);
++    AddLabel(t, "Press Backspace to remove a shortcut.", 14, 260, 272, 9);
++
++    AddLabel(t, "Text and page colors: Advanced Options, FixedPageUI.TextColor and FixedPageUI.BackgroundColor.", 6,
++             278, 288, 18);
++    t.Item(nullptr, kAtomButton, TrW("OK"), BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 188, 300, 50, 14, IDOK);
++    t.Item(nullptr, kAtomButton, TrW("Cancel"), BS_PUSHBUTTON | WS_TABSTOP, 0, 244, 300, 50, 14, IDCANCEL);
++}
++
++bool IsChecked(HWND hDlg, int id) {
++    return IsDlgButtonChecked(hDlg, id) == BST_CHECKED;
++}
++
++void SetChecked(HWND hDlg, int id, bool checked) {
++    CheckDlgButton(hDlg, id, checked ? BST_CHECKED : BST_UNCHECKED);
++}
++
++int TrackbarPos(HWND hDlg, int id) {
++    return (int)SendDlgItemMessageW(hDlg, id, TBM_GETPOS, 0, 0);
++}
++
++void UpdateOpacityLabels(HWND hDlg) {
++    WCHAR text[16];
++    _snwprintf_s(text, dimof(text), _TRUNCATE, L"%d%%", TrackbarPos(hDlg, kIdTextOpacity));
++    SetDlgItemTextW(hDlg, kIdTextOpacityValue, text);
++    _snwprintf_s(text, dimof(text), _TRUNCATE, L"%d%%", TrackbarPos(hDlg, kIdBackgroundOpacity));
++    SetDlgItemTextW(hDlg, kIdBackgroundOpacityValue, text);
++}
++
++void SetupTrackbar(HWND hDlg, int id, int minPos, int pos) {
++    HWND ctrl = GetDlgItem(hDlg, id);
++    SendMessageW(ctrl, TBM_SETRANGE, FALSE, MAKELPARAM(minPos, 100));
++    SendMessageW(ctrl, TBM_SETTICFREQ, 10, 0);
++    SendMessageW(ctrl, TBM_SETPAGESIZE, 0, 10);
++    SendMessageW(ctrl, TBM_SETPOS, TRUE, pos);
++}
++
++// Backspace and Delete remove the shortcut of a hotkey control
++LRESULT CALLBACK HotkeyControlProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) {
++    if (msg == WM_KEYDOWN && (wp == VK_BACK || wp == VK_DELETE) && GetKeyState(VK_CONTROL) >= 0 &&
++        GetKeyState(VK_MENU) >= 0) {
++        SendMessageW(hwnd, HKM_SETHOTKEY, 0, 0);
++        return 0;
++    }
++    if (msg == WM_NCDESTROY) {
++        RemoveWindowSubclass(hwnd, HotkeyControlProc, id);
++    }
++    return DefSubclassProc(hwnd, msg, wp, lp);
++}
++
++void InitSettingsDialog(HWND hDlg) {
++    if (UseDarkModeLib()) {
++        DarkMode::setDarkWndSafe(hDlg);
++    }
++    StealthPrefs& p = gStealthPrefs;
++    SetChecked(hDlg, kIdShowFrame, p.showFrame);
++    SetChecked(hDlg, kIdAttach, p.attachToWindow);
++    SetChecked(hDlg, kIdOnTop, p.alwaysOnTop);
++    SetChecked(hDlg, kIdActivate, p.activateOnClick);
++    SetChecked(hDlg, kIdClickThrough, p.clickThrough);
++    SetChecked(hDlg, kIdHideTaskbar, p.hideFromTaskbar);
++    SetChecked(hDlg, kIdHideImages, p.hideImages);
++    EnableWindow(GetDlgItem(hDlg, kIdClickThrough), !p.showFrame);
++    SetupTrackbar(hDlg, kIdTextOpacity, 10, p.textOpacity);
++    SetupTrackbar(hDlg, kIdBackgroundOpacity, 0, p.backgroundOpacity);
++    UpdateOpacityLabels(hDlg);
++    for (int id = 1; id <= kHotkeyCount; id++) {
++        HWND ctrl = GetDlgItem(hDlg, kIdHotkeyFirst + id - 1);
++        // a key alone or with Shift only gets Ctrl+Alt
++        SendMessageW(ctrl, HKM_SETRULES, HKCOMB_NONE | HKCOMB_S, MAKELPARAM(HOTKEYF_CONTROL | HOTKEYF_ALT, 0));
++        Hotkey hotkey;
++        WORD value = ParseHotkey(HotkeyField(p, id), hotkey) ? ToHotkeyControlValue(hotkey) : 0;
++        SendMessageW(ctrl, HKM_SETHOTKEY, value, 0);
++        gDialogHotkeys[id] = value;
++        SetWindowSubclass(ctrl, HotkeyControlProc, (UINT_PTR)id, 0);
++    }
++    CenterDialog(hDlg);
++}
++
++// applies the settings of the dialog; false when one of its hotkeys is already in use
++bool ApplySettingsDialog(HWND hDlg) {
++    StealthPrefs p = gStealthPrefs;
++    p.showFrame = IsChecked(hDlg, kIdShowFrame);
++    p.attachToWindow = IsChecked(hDlg, kIdAttach);
++    p.alwaysOnTop = IsChecked(hDlg, kIdOnTop);
++    p.activateOnClick = IsChecked(hDlg, kIdActivate);
++    p.clickThrough = IsChecked(hDlg, kIdClickThrough);
++    p.hideFromTaskbar = IsChecked(hDlg, kIdHideTaskbar);
++    p.hideImages = IsChecked(hDlg, kIdHideImages);
++    p.textOpacity = Clamp(TrackbarPos(hDlg, kIdTextOpacity), 10, 100);
++    p.backgroundOpacity = Clamp(TrackbarPos(hDlg, kIdBackgroundOpacity), 0, 100);
++    for (int id = 1; id <= kHotkeyCount; id++) {
++        WORD value = (WORD)SendDlgItemMessageW(hDlg, kIdHotkeyFirst + id - 1, HKM_GETHOTKEY, 0, 0);
++        // unchanged: keeps what the control cannot show, like the Win key
++        if (value != gDialogHotkeys[id]) {
++            FormatHotkey(FromHotkeyControlValue(value), HotkeyField(p, id), kHotkeyCch);
++        }
++    }
++    int failed = RegisterStealthHotkeys(p);
++    if (failed != 0) {
++        UnregisterStealthHotkeys();
++        WCHAR msg[300];
++        FormatTrW(msg, dimof(msg), "The shortcut %s is already in use. Please choose another one.",
++                  ToWStrTemp(HotkeyField(p, failed)));
++        UINT flags = MB_OK | MB_ICONWARNING | (IsUIRtl() ? MB_RTLREADING | MB_RIGHT : 0);
++        MessageBoxW(hDlg, msg, TrW("Stealth Mode Settings"), flags);
++        SetFocus(GetDlgItem(hDlg, kIdHotkeyFirst + failed - 1));
++        return false;
++    }
++    StealthPrefs old = gStealthPrefs;
++    gStealthPrefs = p;
++    ApplyChangedSettings(old);
++    return true;
++}
++
++INT_PTR CALLBACK StealthSettingsDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM) {
++    switch (msg) {
++        case WM_INITDIALOG:
++            InitSettingsDialog(hDlg);
++            return TRUE;
++        case WM_HSCROLL:
++            UpdateOpacityLabels(hDlg);
++            return TRUE;
++        case WM_COMMAND:
++            switch (LOWORD(wp)) {
++                case kIdShowFrame:
++                    EnableWindow(GetDlgItem(hDlg, kIdClickThrough), !IsChecked(hDlg, kIdShowFrame));
++                    return TRUE;
++                case IDOK:
++                    if (ApplySettingsDialog(hDlg)) {
++                        EndDialog(hDlg, IDOK);
++                    }
++                    return TRUE;
++                case IDCANCEL:
++                    EndDialog(hDlg, IDCANCEL);
++                    return TRUE;
++            }
++            break;
++    }
++    return FALSE;
++}
++
++void InitializeStealth();
++
++void ShowStealthSettingsDialog(MainWindow* win) {
++    if (!win) {
++        return;
++    }
++    InitializeStealth();
++    ReloadChangedSettings();
++    INITCOMMONCONTROLSEX icc{};
++    icc.dwSize = sizeof(icc);
++    icc.dwICC = ICC_BAR_CLASSES | ICC_HOTKEY_CLASS;
++    InitCommonControlsEx(&icc);
++    // the hotkey controls do not see keys that are registered hotkeys
++    UnregisterStealthHotkeys();
++    DialogTemplate t;
++    BuildSettingsDialog(t);
++    gSettingsDialogOpen = true;
++    INT_PTR res = DialogBoxIndirectParamW(GetModuleHandleW(nullptr), t.Finish(), win->hwndFrame,
++                                          StealthSettingsDlgProc, 0);
++    gSettingsDialogOpen = false;
++    if (res != IDOK) {
++        RegisterStealthHotkeys(gStealthPrefs);
++    }
++}
++
++void OnStealthHotkey(int id) {
++    ReloadChangedSettings();
++    MainWindow* win = HotkeyWindow();
++    if (!win) {
++        return;
++    }
++    switch (id) {
++        case kHotkeyToggle:
++            StealthToggle(win);
++            break;
++        case kHotkeyHide:
++            if (win->isStealth) {
++                SetHiddenByUser(!gStealth.hiddenByUser);
++            } else if (gBossHiddenHwnd && IsWindow(gBossHiddenHwnd)) {
++                ShowWindow(gBossHiddenHwnd, SW_SHOW);
++                gBossHiddenHwnd = nullptr;
++            } else {
++                gBossHiddenHwnd = win->hwndFrame;
++                ShowWindow(win->hwndFrame, SW_HIDE);
++            }
++            break;
++        case kHotkeyClickThrough:
++            ToggleClickThrough();
++            break;
++        case kHotkeyNextPage:
++            HwndSendCommand(win->hwndFrame, CmdGoToNextPage);
++            break;
++        case kHotkeyPrevPage:
++            HwndSendCommand(win->hwndFrame, CmdGoToPrevPage);
++            break;
++    }
++}
++
++void InitializeStealth() {
++    if (gStealthInitialized) {
++        return;
++    }
++    gStealthInitialized = true;
++    LoadStealthSettings();
++    gStealthHideImages = gStealthPrefs.hideImages;
++    EnsureStealthWindow();
++    RegisterStealthHotkeys(gStealthPrefs);
++    // write the file with all settings
++    SaveStealthSettings();
++}
++
++void EnterStealth(MainWindow* win, bool resume) {
++    if (!win || win->isStealth || !IsMainWindowValid(win)) {
++        return;
++    }
++    if (StealthFrame()) {
++        StealthExit(gStealth.win);
++    }
++    if (!win->AsFixed()) {
++        // only documents shown as pages are painted through the transparent window
++        ShowTemporaryNotification(win->hwndCanvas, _TRA("Stealth mode needs an open document (CHM files: set "
++                                                        "ChmUI.UseFixedPageUI = true in the advanced options)"));
++        return;
++    }
++    if (win->isFullScreen || win->presentation) {
++        ExitFullScreen(win);
++    }
++    InitializeStealth();
++    // pick up changes made in the settings file
++    ReloadChangedSettings();
++    RegisterStealthHotkeys(gStealthPrefs);
++    ApplyHideImages();
++
++    HWND hwnd = win->hwndFrame;
++    if (IsIconic(hwnd)) {
++        ShowWindow(hwnd, SW_RESTORE);
++    }
++    Rect frame = WindowRect(hwnd);
++    Rect canvas = WindowRect(win->hwndCanvas);
++    Rect target = canvas;
++    const Rect& saved = gStealthPrefs.rect;
++    if (resume && saved.dx >= kMinDx && saved.dy >= kMinDy && IsOnSomeMonitor(saved)) {
++        target = saved;
++    }
++    if (target.dx < kMinDx || target.dy < kMinDy) {
++        return;
++    }
++
++    gStealth.win = win;
++    gStealth.hiddenByUser = false;
++    gStealth.userMoving = false;
++    gStealth.savedStyle = GetWindowLongPtrW(hwnd, GWL_STYLE);
++    gStealth.savedExStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
++    gStealth.wasZoomed = IsZoomed(hwnd) != FALSE;
++    gStealth.insetLeft = canvas.x - frame.x;
++    gStealth.insetTop = canvas.y - frame.y;
++    gStealth.insetRight = frame.x + frame.dx - (canvas.x + canvas.dx);
++    gStealth.insetBottom = frame.y + frame.dy - (canvas.y + canvas.dy);
++    win->isStealth = true;
++    // the title shows only "SumatraPDF", not the document (StealthFrameProc)
++    SetWindowTextW(hwnd, kStealthTitle);
++
++    // hide everything but the canvas, as full screen mode does
++    bool showFavorites = gGlobalPrefs->showFavorites;
++    if (win->tocVisible || gGlobalPrefs->showFavorites) {
++        SetSidebarVisibility(win, false, false);
++    }
++    gGlobalPrefs->showFavorites = showFavorites;
++    SetMenu(hwnd, nullptr);
++    ShowWindow(win->hwndReBar, SW_HIDE);
++    if (win->tabsCtrl) {
++        win->tabsCtrl->SetIsVisible(false);
++    }
++    ShowWindow(win->hwndCaption, SW_HIDE);
++
++    ApplyPresentation(target, true);
++
++    gStealthPrefs.resume = true;
++    gStealthPrefs.rect = target;
++    SetTimer(gStealthHwnd, kTimerId, 1000, nullptr);
++
++    if (resume && gStealthPrefs.attachedProcess[0] && gStealthPrefs.hasAnchors) {
++        HWND found = FindByIdentity(gStealthPrefs.attachedProcess, gStealthPrefs.attachedClass,
++                                    gStealthPrefs.attachedTitle);
++        if (found) {
++            StartAttachment(found, gStealthPrefs.horizontal, gStealthPrefs.vertical);
++        } else {
++            // not open yet: stay where the reader was and attach once it opens
++            gStealth.pendingAttach = true;
++            SaveStealthSettings();
++        }
++    } else if (gStealthPrefs.attachToWindow) {
++        AttachToWindowBelow();
++    } else {
++        Detach();
++        SaveStealthSettings();
++    }
++}
++
++Rect NormalFrameAround(Rect r) {
++    Rect frame(r.x - gStealth.insetLeft, r.y - gStealth.insetTop, r.dx + gStealth.insetLeft + gStealth.insetRight,
++               r.dy + gStealth.insetTop + gStealth.insetBottom);
++    return frame;
++}
++
++void InsertAfterCommand(HMENU menu, int afterCmd, UINT flags, UINT_PTR id, const WCHAR* text) {
++    int n = GetMenuItemCount(menu);
++    for (int i = 0; i < n; i++) {
++        if (GetMenuItemID(menu, i) == (UINT)afterCmd) {
++            InsertMenuW(menu, (UINT)(i + 1), MF_BYPOSITION | flags, id, text);
++            return;
++        }
++    }
++    AppendMenuW(menu, flags, id, text);
++}
++
++// ----- the table of contents and the favorites in a window of their own -----
++
++const WCHAR* const kSidebarClass = L"SUMATRA_PDF_STEALTH_SIDEBAR";
++constexpr DWORD kSidebarStyle = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN;
++constexpr DWORD kSidebarExStyle = WS_EX_TOOLWINDOW;
++
++bool HasVisibleStyle(HWND hwnd) {
++    return hwnd && IsWindow(hwnd) && (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
++}
++
++// the table of contents above the favorites, as in the sidebar
++void LayoutSidebar() {
++    HWND hwnd = gSidebar.hwnd;
++    if (!hwnd) {
++        return;
++    }
++    RECT rc{};
++    GetClientRect(hwnd, &rc);
++    int dx = rc.right - rc.left;
++    int dy = rc.bottom - rc.top;
++    bool toc = HasVisibleStyle(gSidebar.tocBox);
++    bool fav = HasVisibleStyle(gSidebar.favBox);
++    int tocDy = 0;
++    if (toc && fav) {
++        tocDy = gGlobalPrefs->tocDy > 0 ? gGlobalPrefs->tocDy : dy / 2;
++        tocDy = Clamp(tocDy, dy / 4, dy - dy / 4);
++    } else if (toc) {
++        tocDy = dy;
++    }
++    // the boxes lay out their title and tree in WM_SIZE
++    if (toc) {
++        MoveWindow(gSidebar.tocBox, 0, 0, dx, tocDy, TRUE);
++        SendMessageW(gSidebar.tocBox, WM_SIZE, 0, 0);
++    }
++    if (fav) {
++        MoveWindow(gSidebar.favBox, 0, tocDy, dx, dy - tocDy, TRUE);
++        SendMessageW(gSidebar.favBox, WM_SIZE, 0, 0);
++    }
++}
++
++// Where the sidebar window goes: where the user put it, relative to the document; otherwise next
++// to the document, on its left if the screen has room there, else on its right, else over its left
++// edge.
++Rect SidebarPlace(HWND frame) {
++    Rect c = ContentRect(frame);
++    if (gSidebar.userPlaced) {
++        return Rect(c.x + gSidebar.offset.x, c.y + gSidebar.offset.y, gSidebar.size.dx, gSidebar.size.dy);
++    }
++    int clientDx = Clamp(gGlobalPrefs->sidebarDx, DpiScale(frame, 200), DpiScale(frame, 480));
++    RECT r = {0, 0, clientDx, 100};
++    AdjustWindowRectEx(&r, kSidebarStyle, FALSE, kSidebarExStyle);
++    int dx = r.right - r.left;
++    int dy = std::max(c.dy, DpiScale(frame, 240));
++    Rect work = GetWorkAreaRect(c, frame);
++    int x = c.x - dx;
++    if (x < work.x) {
++        x = c.x + c.dx;
++        if (x + dx > work.x + work.dx) {
++            x = c.x;
++        }
++    }
++    dy = std::min(dy, work.dy);
++    int y = std::max(work.y, std::min(c.y, work.y + work.dy - dy));
++    return Rect(x, y, dx, dy);
++}
++
++// keeps the sidebar window next to the reader, and visible only while the reader is
++void PlaceSidebar() {
++    HWND hwnd = gSidebar.hwnd;
++    MainWindow* win = gStealth.win;
++    if (!hwnd || !win || gSidebar.win != win || gSidebar.userMoving) {
++        return;
++    }
++    HWND frame = win->hwndFrame;
++    if (!IsWindowVisible(frame) || IsIconic(frame)) {
++        if (IsWindowVisible(hwnd)) {
++            ShowWindow(hwnd, SW_HIDE);
++        }
++        return;
++    }
++    Rect r = SidebarPlace(frame);
++    if (WindowRect(hwnd) != r) {
++        SetWindowPos(hwnd, nullptr, r.x, r.y, r.dx, r.dy, SWP_NOZORDER | SWP_NOACTIVATE);
++    }
++    if (!IsWindowVisible(hwnd)) {
++        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
++    }
++}
++
++// puts the boxes back into the frame they came from; the sidebar sets whether they are visible
++void ReturnSidebarBoxes() {
++    HWND frame = gSidebar.frame;
++    HWND boxes[2] = {gSidebar.tocBox, gSidebar.favBox};
++    for (HWND box : boxes) {
++        if (box && IsWindow(box) && frame && IsWindow(frame) && GetParent(box) != frame) {
++            SetParent(box, frame);
++        }
++    }
++    gSidebar.tocBox = nullptr;
++    gSidebar.favBox = nullptr;
++}
++
++void CloseSidebar() {
++    ReturnSidebarBoxes();
++    HWND hwnd = gSidebar.hwnd;
++    gSidebar.hwnd = nullptr;
++    gSidebar.win = nullptr;
++    gSidebar.userMoving = false;
++    if (hwnd && IsWindow(hwnd)) {
++        DestroyWindow(hwnd);
++    }
++}
++
++// the window in stealth mode was closed (its frame destroyed the sidebar window it owned)
++void ForgetSidebar() {
++    CloseSidebar();
++    gSidebar = SidebarWindow{};
++    gKeptAbove.Reset();
++}
++
++LRESULT CALLBACK SidebarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
++    switch (msg) {
++        case WM_SIZE:
++            LayoutSidebar();
++            return 0;
++
++        case WM_GETMINMAXINFO: {
++            MINMAXINFO* info = (MINMAXINFO*)lp;
++            info->ptMinTrackSize.x = DpiScale(hwnd, 120);
++            info->ptMinTrackSize.y = DpiScale(hwnd, 120);
++            return 0;
++        }
++
++        case WM_ENTERSIZEMOVE:
++            gSidebar.userMoving = true;
++            break;
++
++        case WM_EXITSIZEMOVE: {
++            gSidebar.userMoving = false;
++            MainWindow* win = gSidebar.win;
++            if (win && gStealth.win == win && win->isStealth) {
++                Rect c = ContentRect(win->hwndFrame);
++                Rect r = WindowRect(hwnd);
++                gSidebar.userPlaced = true;
++                gSidebar.offset = Point(r.x - c.x, r.y - c.y);
++                gSidebar.size = Size(r.dx, r.dy);
++            }
++            break;
++        }
++
++        case WM_CLOSE: {
++            // as the close buttons of the boxes: closes the table of contents and the favorites
++            MainWindow* win = gSidebar.win;
++            if (win && IsMainWindowValid(win)) {
++                SetSidebarVisibility(win, false, false);
++            } else {
++                CloseSidebar();
++            }
++            return 0;
++        }
++
++        case WM_DESTROY:
++            // destroyed with the frame that owns it: the boxes go back to that frame, which
++            // destroys them as it always does
++            if (hwnd == gSidebar.hwnd) {
++                ReturnSidebarBoxes();
++                gSidebar.hwnd = nullptr;
++                gSidebar.win = nullptr;
++            }
++            break;
++    }
++    return DefWindowProcW(hwnd, msg, wp, lp);
++}
++
++HWND CreateSidebarWindow(MainWindow* win) {
++    static bool registered = false;
++    HINSTANCE inst = GetModuleHandleW(nullptr);
++    if (!registered) {
++        WNDCLASSEXW wc{};
++        wc.cbSize = sizeof(wc);
++        wc.lpfnWndProc = SidebarWndProc;
++        wc.hInstance = inst;
++        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
++        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
++        wc.lpszClassName = kSidebarClass;
++        registered = RegisterClassExW(&wc) != 0;
++    }
++    // owned by the reader: always above it; titled like the reader, without the document
++    return CreateWindowExW(kSidebarExStyle, kSidebarClass, kStealthTitle, kSidebarStyle, 0, 0, 0, 0, win->hwndFrame,
++                           nullptr, inst, nullptr);
++}
++
++// Follows the table of contents and the favorites being opened and closed in stealth mode.
++void UpdateSidebar(MainWindow* win) {
++    // the splitters stay in the frame, which cannot show them
++    if (win->sidebarSplitter) {
++        HwndSetVisibility(win->sidebarSplitter->hwnd, false);
++    }
++    if (win->favSplitter) {
++        HwndSetVisibility(win->favSplitter->hwnd, false);
++    }
++    bool toc = win->tocVisible && HasVisibleStyle(win->hwndTocBox);
++    bool fav = HasVisibleStyle(win->hwndFavBox);
++    if (!toc && !fav) {
++        CloseSidebar();
++        return;
++    }
++    if (gSidebar.hwnd && gSidebar.win != win) {
++        CloseSidebar();
++    }
++    if (!gSidebar.hwnd) {
++        gSidebar.hwnd = CreateSidebarWindow(win);
++        if (!gSidebar.hwnd) {
++            return;
++        }
++        gSidebar.win = win;
++        gSidebar.frame = win->hwndFrame;
++        gSidebar.userMoving = false;
++        if (UseDarkModeLib()) {
++            DarkMode::setDarkTitleBar(gSidebar.hwnd);
++        }
++    }
++    HWND boxes[2] = {win->hwndTocBox, win->hwndFavBox};
++    for (HWND box : boxes) {
++        if (box && GetParent(box) != gSidebar.hwnd) {
++            SetParent(box, gSidebar.hwnd);
++        }
++    }
++    gSidebar.tocBox = win->hwndTocBox;
++    gSidebar.favBox = win->hwndFavBox;
++    LayoutSidebar();
++    PlaceSidebar();
++}
++
++void KeepAboveReader(HWND hwnd) {
++    HWND frame = StealthFrame();
++    if (!frame || !hwnd || hwnd == frame || !IsWindow(hwnd)) {
++        return;
++    }
++    if (GetWindow(hwnd, GW_OWNER) != frame) {
++        SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, (LONG_PTR)frame);
++    }
++    if (!gKeptAbove.Contains(hwnd)) {
++        gKeptAbove.Append(hwnd);
++    }
++}
++
++// the windows kept above the reader are on their own again once stealth mode ends
++void ReleaseKeptAbove(HWND frame) {
++    for (HWND hwnd : gKeptAbove) {
++        if (IsWindow(hwnd) && GetWindow(hwnd, GW_OWNER) == frame) {
++            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
++        }
++    }
++    gKeptAbove.Reset();
++}
++
++} // namespace
++
++// ----- public functions -----
++
++COLORREF StealthPageBackground() {
++    COLORREF bg = 0;
++    ThemeDocumentColors(bg);
++    return bg;
++}
++
++void StealthPresent(MainWindow* win, HDC hdc) {
++    if (!win || !win->isStealth || gStealth.win != win) {
++        return;
++    }
++    DoubleBuffer* buffer = win->buffer;
++    if (!buffer || !buffer->hdcBuffer) {
++        return;
++    }
++    COLORREF bg = StealthPageBackground();
++    Rect br = buffer->rect;
++    if (gStealth.framed) {
++        // painted into the client area, which DWM composes with the alpha of its pixels
++        if (br.dx <= 0 || br.dy <= 0 || !EnsureLayer(br.dx, br.dy)) {
++            return;
++        }
++        BitBlt(gLayer.dc, 0, 0, br.dx, br.dy, buffer->hdcBuffer, br.x, br.y, SRCCOPY);
++        GdiFlush();
++        ConvertToLayer(gLayer.bits, (size_t)br.dx * (size_t)br.dy, bg, BackgroundAlpha(), TextAlpha());
++        BitBlt(hdc, br.x, br.y, br.dx, br.dy, gLayer.dc, 0, 0, SRCCOPY);
++        return;
++    }
++
++    HWND frame = win->hwndFrame;
++    Rect wr = WindowRect(frame);
++    if (wr.dx <= 0 || wr.dy <= 0 || !EnsureLayer(wr.dx, wr.dy)) {
++        return;
++    }
++    u32 rawBg = ((u32)GetRValue(bg) << 16) | ((u32)GetGValue(bg) << 8) | (u32)GetBValue(bg);
++    size_t n = (size_t)wr.dx * (size_t)wr.dy;
++    for (size_t i = 0; i < n; i++) {
++        gLayer.bits[i] = rawBg;
++    }
++    POINT origin = {0, 0};
++    ClientToScreen(win->hwndCanvas, &origin);
++    BitBlt(gLayer.dc, origin.x - wr.x, origin.y - wr.y, br.dx, br.dy, buffer->hdcBuffer, br.x, br.y, SRCCOPY);
++    GdiFlush();
++    ConvertToLayer(gLayer.bits, n, bg, BackgroundAlpha(), 255);
++
++    // the text opacity applies to the whole window
++    BLENDFUNCTION blend = {AC_SRC_OVER, 0, (BYTE)TextAlpha(), AC_SRC_ALPHA};
++    POINT src = {0, 0};
++    POINT dst = {wr.x, wr.y};
++    SIZE size = {wr.dx, wr.dy};
++    HDC screen = GetDC(nullptr);
++    UpdateLayeredWindow(frame, screen, &dst, &size, gLayer.dc, &src, 0, &blend, ULW_ALPHA);
++    ReleaseDC(nullptr, screen);
++}
++
++bool StealthFrameProc(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT* res) {
++    if (!win || !win->isStealth || gStealth.win != win) {
++        return false;
++    }
++    switch (msg) {
++        case WM_SETTEXT:
++            // the title (also shown by the taskbar and Alt+Tab) never shows the document
++            *res = DefWindowProcW(hwnd, WM_SETTEXT, 0, (LPARAM)kStealthTitle);
++            return true;
++
++        case WM_GETMINMAXINFO: {
++            // instead of the minimum size of the normal window
++            MINMAXINFO* info = (MINMAXINFO*)lp;
++            RECT rc = {0, 0, kMinDx, kMinDy};
++            DWORD style = (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE);
++            DWORD exStyle = (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
++            AdjustWindowRectEx(&rc, style, FALSE, exStyle);
++            info->ptMinTrackSize.x = rc.right - rc.left;
++            info->ptMinTrackSize.y = rc.bottom - rc.top;
++            *res = 0;
++            return true;
++        }
++
++        case WM_WINDOWPOSCHANGED: {
++            // the sidebar window follows the reader, and is hidden and shown with it
++            const WINDOWPOS* pos = (const WINDOWPOS*)lp;
++            bool movedOrSized = (pos->flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE);
++            if (movedOrSized || (pos->flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW))) {
++                PlaceSidebar();
++            }
++            return false;
++        }
++
++        case WM_ENTERSIZEMOVE:
++            // the reader no longer follows the window it is attached to while the user moves it
++            gStealth.userMoving = true;
++            return false;
++
++        case WM_EXITSIZEMOVE:
++            gStealth.userMoving = false;
++            ReaderMovedByUser();
++            return false;
++
++        case WM_SYSCOMMAND: {
++            WPARAM cmd = wp & 0xFFF0;
++            if (cmd == SC_MAXIMIZE) {
++                *res = 0;
++                return true;
++            }
++            if (cmd == SC_MINIMIZE && gStealthPrefs.hideFromTaskbar) {
++                // without a taskbar button, the reader is hidden instead: the hotkey that shows and
++                // hides it brings it back
++                SetHiddenByUser(true);
++                *res = 0;
++                return true;
++            }
++            return false;
++        }
++    }
++    return false;
++}
++
++void StealthOnStartup(MainWindow* win) {
++    if (gPluginMode || !win) {
++        return;
++    }
++    InitializeStealth();
++    if (gStealthPrefs.resume) {
++        EnterStealth(win, true);
++    }
++}
++
++void StealthToggle(MainWindow* win) {
++    if (!win) {
++        return;
++    }
++    if (win->isStealth) {
++        StealthExit(win);
++    } else {
++        EnterStealth(win, false);
++    }
++}
++
++void StealthExit(MainWindow* win) {
++    if (!win || !win->isStealth || gStealth.win != win) {
++        return;
++    }
++    HWND hwnd = win->hwndFrame;
++    if (IsIconic(hwnd)) {
++        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
++    }
++    gStealth.userMoving = false;
++    // catch up with events of the window it is attached to that are still waiting to be handled:
++    // the normal window comes back around where the reader is now
++    SyncToTarget(false);
++    Rect r = ContentRect(hwnd);
++    if (!IsWindowVisible(hwnd) || r.dx < kMinDx || r.dy < kMinDy || !IsOnSomeMonitor(r)) {
++        r = gStealthPrefs.rect;
++    }
++    Detach();
++    KillTimer(gStealthHwnd, kTimerId);
++    Rect frame = NormalFrameAround(r);
++    Rect work = GetWorkAreaRect(frame, hwnd);
++    if (!IsOnSomeMonitor(frame)) {
++        // nowhere on the screen, as after a monitor was disconnected: in the middle of the work area
++        frame.x = work.x + std::max(0, (work.dx - frame.dx) / 2);
++        frame.y = work.y + std::max(0, (work.dy - frame.dy) / 2);
++    }
++    // keep the title bar reachable
++    if (frame.y < work.y) {
++        frame.y = work.y;
++    }
++
++    // the table of contents and the favorites go back into the frame, open or not as they are
++    CloseSidebar();
++    ReleaseKeptAbove(hwnd);
++    ShowWindow(hwnd, SW_HIDE);
++    SetPerPixelAlpha(hwnd, false);
++    SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
++    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, gStealth.savedExStyle);
++    LONG_PTR kept = GetWindowLongPtrW(hwnd, GWL_STYLE) & kStyleKept;
++    SetWindowLongPtrW(hwnd, GWL_STYLE, (gStealth.savedStyle & ~(kStyleKept | WS_MAXIMIZE | WS_MINIMIZE)) | kept);
++    win->isStealth = false;
++    gStealth.win = nullptr;
++    gStealth.framed = false;
++    gStealth.hiddenByUser = false;
++    FreeLayer();
++    // the title shows the document again
++    WindowTab* tab = win->CurrentTab();
++    HwndSetText(hwnd, tab && tab->frameTitle ? tab->frameTitle : "SumatraPDF");
++
++    // restore what was hidden, as when leaving full screen mode
++    bool tocVisible = tab && tab->showToc;
++    SetSidebarVisibility(win, tocVisible, gGlobalPrefs->showFavorites);
++    if (win->tabsInTitlebar) {
++        ShowWindow(win->hwndCaption, SW_SHOW);
++    }
++    if (win->tabsVisible && win->tabsCtrl) {
++        win->tabsCtrl->SetIsVisible(true);
++    }
++    if (gGlobalPrefs->showToolbar) {
++        ShowWindow(win->hwndReBar, SW_SHOW);
++    }
++    if (!win->isMenuHidden) {
++        SetMenu(hwnd, win->menu);
++    }
++    SetWindowPos(hwnd, HWND_NOTOPMOST, frame.x, frame.y, frame.dx, frame.dy, SWP_FRAMECHANGED | SWP_NOACTIVATE);
++    ShowWindow(hwnd, gStealth.wasZoomed ? SW_MAXIMIZE : SW_SHOW);
++    if (win->tabsInTitlebar) {
++        // extends the frame under the tabs again (Caption.cpp)
++        Rect rc = ClientRect(hwnd);
++        SendMessageW(hwnd, WM_SIZE, IsZoomed(hwnd) ? SIZE_MAXIMIZED : SIZE_RESTORED, MAKELPARAM(rc.dx, rc.dy));
++    }
++    RelayoutWindow(win);
++    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
++
++    gStealthPrefs.resume = false;
++    if (IsOnSomeMonitor(r)) {
++        gStealthPrefs.rect = r;
++    }
++    SaveStealthSettings();
++}
++
++Rect StealthNormalFrameRect(MainWindow* win) {
++    if (!win) {
++        return Rect();
++    }
++    if (!win->isStealth) {
++        return WindowRect(win->hwndFrame);
++    }
++    return NormalFrameAround(gStealthPrefs.rect.dx > 0 ? gStealthPrefs.rect : WindowRect(win->hwndFrame));
++}
++
++bool StealthSkipUpdateCheck(MainWindow* win, bool userInitiated) {
++    // An official update would replace this modified build with SumatraPDF without stealth mode, so
++    // no update check is made. A check asked for in the menu says why.
++    if (userInitiated && win && win->hwndCanvas) {
++        ShowTemporaryNotification(win->hwndCanvas, _TRA("SumatraPDF Stealth does not check for updates: an official "
++                                                        "SumatraPDF update would replace this modified version."));
++    }
++    return true;
++}
++
++bool StealthOnCommand(MainWindow* win, int cmdId) {
++    if (cmdId < kCmdStealthToggle || cmdId > kCmdStealthFrame) {
++        return false;
++    }
++    InitializeStealth();
++    ReloadChangedSettings();
++    switch (cmdId) {
++        case kCmdStealthToggle:
++            StealthToggle(win);
++            return true;
++        case kCmdStealthAttach:
++            if (win && win->isStealth) {
++                AttachToWindowBelow();
++            }
++            return true;
++        case kCmdStealthDetach:
++            Detach();
++            SaveStealthSettings();
++            return true;
++        case kCmdStealthClickThrough:
++            ToggleClickThrough();
++            return true;
++        case kCmdStealthHideImages:
++            gStealthPrefs.hideImages = !gStealthPrefs.hideImages;
++            ApplyHideImages();
++            SaveStealthSettings();
++            return true;
++        case kCmdStealthFrame:
++            gStealthPrefs.showFrame = !gStealthPrefs.showFrame;
++            ReapplyPresentation();
++            SaveStealthSettings();
++            return true;
++        case kCmdStealthSettings:
++            ShowStealthSettingsDialog(win);
++            return true;
++        case kCmdStealthExit:
++            if (win) {
++                HwndSendCommand(win->hwndFrame, CmdExit);
++            }
++            return true;
++    }
++    return false;
++}
++
++void StealthAppendContextMenu(MainWindow* win, HMENU menu) {
++    if (gPluginMode) {
++        return;
++    }
++    InitializeStealth();
++    ReloadChangedSettings();
++    bool stealth = win && win->isStealth;
++    const StealthPrefs& p = gStealthPrefs;
++    WCHAR label[700];
++    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
++    MenuLabel(label, dimof(label), "Stealth Mode", p.hotkeyToggle);
++    AppendMenuW(menu, MF_STRING | (stealth ? MF_CHECKED : 0), kCmdStealthToggle, label);
++    if (stealth) {
++        if (gAttach.active) {
++            const WCHAR* title = gAttach.title[0] ? gAttach.title : gAttach.processName;
++            WCHAR name[600];
++            _snwprintf_s(name, dimof(name), _TRUNCATE, L"%.40ls (%ls)%ls%ls", title, gAttach.processName,
++                         gAttach.lost ? L" " : L"", gAttach.lost ? TrW("(window not open)") : L"");
++            FormatTrW(label, dimof(label), "Attached to: %s", name);
++            EscapeAmpersands(label, dimof(label));
++            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, label);
++            AppendMenuW(menu, MF_STRING, kCmdStealthDetach, TrW("Detach"));
++        } else {
++            AppendMenuW(menu, MF_STRING, kCmdStealthAttach, TrW("Attach to Window Below"));
++        }
++        // the toolbar and the scrollbars are not shown in stealth mode: their items would do nothing
++        // visible
++        RemoveMenu(menu, CmdToggleToolbar, MF_BYCOMMAND);
++        RemoveMenu(menu, CmdToggleScrollbars, MF_BYCOMMAND);
++        AppendMenuW(menu, MF_STRING | (p.showFrame ? MF_CHECKED : 0), kCmdStealthFrame, TrW("Window Frame"));
++        if (!p.showFrame) {
++            MenuLabel(label, dimof(label), "Click-Through", p.hotkeyClickThrough);
++            AppendMenuW(menu, MF_STRING | (p.clickThrough ? MF_CHECKED : 0), kCmdStealthClickThrough, label);
++        }
++    }
++    AppendMenuW(menu, MF_STRING | (p.hideImages ? MF_CHECKED : 0), kCmdStealthHideImages, TrW("Hide Images"));
++    AppendMenuW(menu, MF_STRING, kCmdStealthSettings, TrW("&Stealth Mode Settings..."));
++    if (stealth) {
++        AppendMenuW(menu, MF_STRING, kCmdStealthExit, TrW("Exit SumatraPDF"));
++    }
++}
++
++void StealthSidebarChanged(MainWindow* win) {
++    if (!win || !win->isStealth || gStealth.win != win) {
++        return;
++    }
++    UpdateSidebar(win);
++}
++
++bool StealthSidebarContains(MainWindow* win, HWND hwnd) {
++    return gSidebar.hwnd && gSidebar.win == win && hwnd && IsChild(gSidebar.hwnd, hwnd);
++}
++
++void StealthKeepAboveReader(MainWindow* win, HWND hwnd) {
++    if (!win || !win->isStealth || gStealth.win != win) {
++        return;
++    }
++    KeepAboveReader(hwnd);
++}
++
++void StealthAddToViewMenu(HMENU menu) {
++    if (gPluginMode) {
++        return;
++    }
++    InitializeStealth();
++    WCHAR label[300];
++    MenuLabel(label, dimof(label), "Stealth Mode", gStealthPrefs.hotkeyToggle);
++    InsertAfterCommand(menu, CmdToggleFullscreen, MF_STRING, kCmdStealthToggle, label);
++}
++
++void StealthAddToSettingsMenu(HMENU menu) {
++    if (gPluginMode) {
++        return;
++    }
++    InitializeStealth();
++    InsertAfterCommand(menu, CmdAdvancedOptions, MF_STRING, kCmdStealthSettings, TrW("&Stealth Mode Settings..."));
++}
+diff --git a/src/Stealth.h b/src/Stealth.h
+new file mode 100644
+index 0000000..1bc1858
+--- /dev/null
++++ b/src/Stealth.h
+@@ -0,0 +1,46 @@
++/* Copyright 2026 the SumatraPDF project authors (see AUTHORS file).
++   License: GPLv3 */
++
++// Stealth reading mode, added by the "SumatraPDF Stealth" modification (not in upstream
++// SumatraPDF): only the text of the document stays on screen, over a transparent background,
++// with or without a window frame, optionally attached to the window of another program. See
++// Stealth.cpp.
++
++struct MainWindow;
++
++// true while images are left out of rendered pages (documents rendered by MuPDF); defined in
++// EngineMupdf.cpp
++extern bool gStealthHideImages;
++
++// loads the settings, registers the hotkeys and resumes stealth mode if it was on at exit
++void StealthOnStartup(MainWindow* win);
++void StealthToggle(MainWindow* win);
++void StealthExit(MainWindow* win);
++// handles the stealth commands from menus and hotkeys; returns false for other commands
++bool StealthOnCommand(MainWindow* win, int cmdId);
++void StealthAppendContextMenu(MainWindow* win, HMENU menu);
++// add "Stealth Mode" to the View menu and "Stealth Mode Settings..." to the Settings menu
++void StealthAddToViewMenu(HMENU menu);
++void StealthAddToSettingsMenu(HMENU menu);
++// handles the messages of the frame of a window in stealth mode that stealth mode treats its own
++// way (title, sizes, moves by the user, minimize); returns false for the others
++bool StealthFrameProc(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT* res);
++// the page background, which stealth mode makes transparent
++COLORREF StealthPageBackground();
++// shows the canvas just painted into win->buffer on the transparent stealth window; hdc is the
++// canvas' paint DC
++void StealthPresent(MainWindow* win, HDC hdc);
++// defined in Canvas.cpp
++void StealthPaintCanvas(MainWindow* win);
++// The table of contents and the favorites were opened or closed (SetSidebarVisibility()): in
++// stealth mode they are shown in a window of their own next to the reader, which cannot show them.
++void StealthSidebarChanged(MainWindow* win);
++// whether hwnd is in that window, which belongs to win (FindMainWindowByHwnd())
++bool StealthSidebarContains(MainWindow* win, HWND hwnd);
++// keeps a window opened in stealth mode, as the annotation editor, above the reader
++void StealthKeepAboveReader(MainWindow* win, HWND hwnd);
++// where the normal (non-stealth) frame of a window in stealth mode would be
++Rect StealthNormalFrameRect(MainWindow* win);
++// whether SumatraPDF's update check is skipped (it is: an official update would replace this
++// modified build); a check the user asked for shows why
++bool StealthSkipUpdateCheck(MainWindow* win, bool userInitiated);
+diff --git a/src/SumatraPDF.cpp b/src/SumatraPDF.cpp
+index a317319..6d0c5bf 100644
+--- a/src/SumatraPDF.cpp
++++ b/src/SumatraPDF.cpp
+@@ -55,6 +55,7 @@
+ #include "TextSearch.h"
+ #include "AppColors.h"
+ #include "SumatraPDF.h"
++#include "Stealth.h"
+ #include "Notifications.h"
+ #include "MainWindow.h"
+ #include "WindowTab.h"
+@@ -511,6 +512,13 @@ void RememberDefaultWindowPosition(MainWindow* win) {
+         return;
+     }
+ 
++    if (win->isStealth) {
++        // remember the normal frame around the stealth reader (Stealth.cpp)
++        gGlobalPrefs->windowState = WIN_STATE_NORMAL;
++        gGlobalPrefs->windowPos = StealthNormalFrameRect(win);
++        return;
++    }
++
+     if (win->presentation) {
+         gGlobalPrefs->windowState = win->windowStateBeforePresentation;
+     } else if (win->isFullScreen) {
+@@ -657,7 +665,7 @@ static void UpdateWindowRtlLayout(MainWindow* win) {
+ void RebuildMenuBarForWindow(MainWindow* win) {
+     HMENU oldMenu = win->menu;
+     win->menu = BuildMenu(win);
+-    if (!win->presentation && !win->isFullScreen && !win->isMenuHidden) {
++    if (!win->presentation && !win->isFullScreen && !win->isStealth && !win->isMenuHidden) {
+         SetMenu(win->hwndFrame, win->menu);
+     }
+     FreeMenuOwnerDrawInfoData(oldMenu);
+@@ -3676,7 +3684,7 @@ static void RelayoutFrame(MainWindow* win, bool updateToolbars = true, int sideb
+     DeferWinPosHelper dh;
+ 
+     // Tabbar and toolbar at the top
+-    if (!win->presentation && !win->isFullScreen) {
++    if (!win->presentation && !win->isFullScreen && !win->isStealth) {
+         if (win->tabsInTitlebar) {
+             if (dwm::IsCompositionEnabled()) {
+                 int frameThickness = GetSystemMetrics(SM_CYFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+@@ -3718,7 +3726,7 @@ static void RelayoutFrame(MainWindow* win, bool updateToolbars = true, int sideb
+             }
+         }
+     }
+-    if (gGlobalPrefs->showToolbar && !win->presentation && !win->isFullScreen) {
++    if (gGlobalPrefs->showToolbar && !win->presentation && !win->isFullScreen && !win->isStealth) {
+         if (updateToolbars) {
+             Rect rcRebar = WindowRect(win->hwndReBar);
+             dh.SetWindowPos(win->hwndReBar, nullptr, rc.x, rc.y, rc.dx, rcRebar.dy, SWP_NOZORDER);
+@@ -3729,8 +3737,8 @@ static void RelayoutFrame(MainWindow* win, bool updateToolbars = true, int sideb
+     }
+ 
+     // ToC and Favorites sidebars at the left
+-    bool showFavorites = gGlobalPrefs->showFavorites && !gPluginMode && CanAccessDisk();
+-    bool tocVisible = win->tocVisible;
++    bool showFavorites = gGlobalPrefs->showFavorites && !gPluginMode && CanAccessDisk() && !win->isStealth;
++    bool tocVisible = win->tocVisible && !win->isStealth;
+     if (tocVisible || showFavorites) {
+         Size toc = ClientRect(win->hwndTocBox).Size();
+         if (sidebarDx > 0) {
+@@ -4122,7 +4130,7 @@ static void OnMenuGoToPage(MainWindow* win) {
+     }
+ 
+     // Don't show a dialog if we don't have to - use the Toolbar instead
+-    if (gGlobalPrefs->showToolbar && !win->isFullScreen && !win->presentation) {
++    if (gGlobalPrefs->showToolbar && !win->isFullScreen && !win->presentation && !win->isStealth) {
+         FocusPageNoEdit(win->hwndPageEdit);
+         return;
+     }
+@@ -4145,6 +4153,10 @@ void EnterFullScreen(MainWindow* win, bool presentation) {
+         return;
+     }
+ 
++    if (win->isStealth) {
++        StealthExit(win);
++    }
++
+     if (!IsWindowVisible(win->hwndFrame)) {
+         return;
+     }
+@@ -4300,7 +4312,8 @@ static int wrapIdx(int idx, int max) {
+ void AdvanceFocus(MainWindow* win) {
+     // Tab order: Frame -> Page -> Find -> ToC -> Favorites -> Frame -> ...
+ 
+-    bool hasToolbar = !win->isFullScreen && !win->presentation && gGlobalPrefs->showToolbar && win->IsDocLoaded();
++    bool hasToolbar = !win->isFullScreen && !win->presentation && !win->isStealth && gGlobalPrefs->showToolbar &&
++                      win->IsDocLoaded();
+     int direction = IsShiftPressed() ? -1 : 1;
+ 
+     const int MAX_WINDOWS = 5;
+@@ -4830,6 +4843,8 @@ void SetSidebarVisibility(MainWindow* win, bool tocVisible, bool showFavorites)
+     win->favSplitter->isLive = true;
+ 
+     RelayoutFrame(win, false);
++    // in stealth mode, in a window of their own (Stealth.cpp)
++    StealthSidebarChanged(win);
+ }
+ 
+ // if url-encoded s is bigger than a reasonable URL path,
+@@ -5379,6 +5394,11 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
+         return DefWindowProc(hwnd, msg, wp, lp);
+     }
+ 
++    // stealth reading mode commands (Stealth.cpp)
++    if (StealthOnCommand(win, cmdId)) {
++        return 0;
++    }
++
+     WindowTab* tab = win->CurrentTab();
+     if (!win->IsCurrentTabAbout()) {
+         if (CmdOpenWithKnownExternalViewerFirst < cmdId && cmdId < CmdOpenWithKnownExternalViewerLast) {
+@@ -6349,8 +6369,16 @@ HWND gLastActiveFrameHwnd = nullptr;
+ LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+     MainWindow* win = FindMainWindowByHwnd(hwnd);
+ 
++    if (win && win->isStealth) {
++        // the frame of a window in stealth mode (Stealth.cpp)
++        LRESULT stealthRes = 0;
++        if (StealthFrameProc(win, hwnd, msg, wp, lp, &stealthRes)) {
++            return stealthRes;
++        }
++    }
++
+     // DbgLogMsg("frame:", hwnd, msg, wp, lp);
+-    if (win && win->tabsInTitlebar) {
++    if (win && win->tabsInTitlebar && !win->isStealth) {
+         bool callDefault = true;
+         LRESULT res = CustomCaptionFrameProc(hwnd, msg, wp, lp, &callDefault, win);
+         if (!callDefault) {
+@@ -6653,7 +6681,9 @@ void GetProgramInfo(str::Str& s) {
+ }
+ 
+ bool CrashHandlerCanUseNet() {
+-    return HasPermission(Perm::InternetAccess);
++    // SumatraPDF Stealth: crashes of this modified build are not reported to the SumatraPDF project,
++    // nor are its debug symbols, which would not match, downloaded from there
++    return false;
+ }
+ 
+ void ShowCrashHandlerMessage() {
+diff --git a/src/SumatraStartup.cpp b/src/SumatraStartup.cpp
+index 015f002..1f06e83 100644
+--- a/src/SumatraStartup.cpp
++++ b/src/SumatraStartup.cpp
+@@ -41,6 +41,7 @@
+ #include "TextSearch.h"
+ #include "Notifications.h"
+ #include "SumatraPDF.h"
++#include "Stealth.h"
+ #include "MainWindow.h"
+ #include "WindowTab.h"
+ #include "UpdateCheck.h"
+@@ -2562,6 +2563,8 @@ ContinueOpenWindow:
+     if (flags.fileNames.Size() == 0) {
+         FlagsEnterFullscreen(flags, win);
+     }
++    // stealth reading mode: hotkeys, and resuming it if it was on at exit (Stealth.cpp)
++    StealthOnStartup(win);
+ 
+     if (flags.stressTestPath) {
+         // don't save file history and preference changes
+diff --git a/src/Toolbar.cpp b/src/Toolbar.cpp
+index 94b156a..04f8a3b 100644
+--- a/src/Toolbar.cpp
++++ b/src/Toolbar.cpp
+@@ -27,6 +27,7 @@ extern "C" {
+ #include "TextSelection.h"
+ #include "TextSearch.h"
+ #include "SumatraPDF.h"
++#include "Stealth.h"
+ #include "MainWindow.h"
+ #include "WindowTab.h"
+ #include "resource.h"
+@@ -384,7 +385,7 @@ void SetToolbarButtonEnableState(MainWindow* win, int cmdId, bool isEnabled) {
+     }
+ }
+ void ShowOrHideToolbar(MainWindow* win) {
+-    if (win->presentation || win->isFullScreen) {
++    if (win->presentation || win->isFullScreen || win->isStealth) {
+         return;
+     }
+     if (gGlobalPrefs->showToolbar) {
+diff --git a/src/UpdateCheck.cpp b/src/UpdateCheck.cpp
+index ce9e65a..43ddf7a 100644
+--- a/src/UpdateCheck.cpp
++++ b/src/UpdateCheck.cpp
+@@ -30,6 +30,7 @@
+ #include "SumatraDialogs.h"
+ #include "HomePage.h"
+ #include "UpdateCheck.h"
++#include "Stealth.h"
+ 
+ #include "utils/Log.h"
+ 
+@@ -618,6 +619,10 @@ static void UpdateCheckAsync(UpdateCheckAsyncData* data) {
+ // if autoCheck is true, this is a check *not* triggered by explicit action
+ // of the user and therefore will show less UI
+ void StartAsyncUpdateCheck(MainWindow* win, UpdateCheck updateCheckType) {
++    // SumatraPDF Stealth: official updates would replace this modified build (Stealth.cpp)
++    if (StealthSkipUpdateCheck(win, updateCheckType == UpdateCheck::UserInitiated)) {
++        return;
++    }
+     if (!ShouldCheckForUpdate(updateCheckType)) {
+         return;
+     }
+diff --git a/translations/translations-good.txt b/translations/translations-good.txt
+index e43e3de..d4999c6 100644
+--- a/translations/translations-good.txt
++++ b/translations/translations-good.txt
+@@ -40514,4 +40514,400 @@ tr:belge yazdırılıyor
+ tw:正在列印文件
+ uk:друк документа
+ uz:hujjatni chop etish
+-vn:đang in tập tin
+\ No newline at end of file
++vn:đang in tập tin
++:Stealth Mode
++br:Modo Furtivo
++cn:隐身模式
++de:Tarnmodus
++es:Modo sigiloso
++fr:Mode furtif
++it:Modalità invisibile
++ja:ステルスモード
++kr:스텔스 모드
++pt:Modo furtivo
++ru:Скрытый режим
++tw:隱身模式
++:Attached to: %s
++br:Anexado a: %s
++cn:已吸附到：%s
++de:Angedockt an: %s
++es:Acoplado a: %s
++fr:Attaché à : %s
++it:Agganciato a: %s
++ja:吸着先: %s
++kr:붙인 창: %s
++pt:Anexado a: %s
++ru:Прикреплено к: %s
++tw:已吸附到：%s
++:(window not open)
++br:(janela não aberta)
++cn:（窗口未打开）
++de:(Fenster nicht geöffnet)
++es:(ventana no abierta)
++fr:(fenêtre non ouverte)
++it:(finestra non aperta)
++ja:(ウィンドウが開いていません)
++kr:(창이 열려 있지 않음)
++pt:(janela não aberta)
++ru:(окно не открыто)
++tw:（視窗未開啟）
++:Detach
++br:Desanexar
++cn:取消吸附
++de:Lösen
++es:Desacoplar
++fr:Détacher
++it:Sgancia
++ja:吸着を解除
++kr:붙이기 해제
++pt:Desanexar
++ru:Открепить
++tw:取消吸附
++:Attach to Window Below
++br:Anexar à Janela Abaixo
++cn:吸附到下方窗口
++de:An Fenster darunter andocken
++es:Acoplar a la ventana de abajo
++fr:Attacher à la fenêtre en dessous
++it:Aggancia alla finestra sottostante
++ja:下のウィンドウに吸着
++kr:아래 창에 붙이기
++pt:Anexar à janela abaixo
++ru:Прикрепить к окну ниже
++tw:吸附到下方視窗
++:Window Frame
++br:Moldura da Janela
++cn:窗口外框
++de:Fensterrahmen
++es:Marco de ventana
++fr:Cadre de fenêtre
++it:Cornice della finestra
++ja:ウィンドウ枠
++kr:창 테두리
++pt:Moldura da janela
++ru:Рамка окна
++tw:視窗外框
++:Click-Through
++br:Clique Através
++cn:鼠标穿透
++de:Durchklicken
++es:Clic a través
++fr:Clic traversant
++it:Clic passante
++ja:クリック透過
++kr:클릭 통과
++pt:Clique através
++ru:Сквозные щелчки
++tw:滑鼠穿透
++:Hide Images
++br:Ocultar Imagens
++cn:隐藏图片
++de:Bilder ausblenden
++es:Ocultar imágenes
++fr:Masquer les images
++it:Nascondi immagini
++ja:画像を隠す
++kr:이미지 숨기기
++pt:Ocultar imagens
++ru:Скрыть изображения
++tw:隱藏圖片
++:&Stealth Mode Settings...
++br:Configurações do Modo &Furtivo...
++cn:隐身模式设置(&S)...
++de:&Tarnmodus-Einstellungen…
++es:Ajustes del modo &sigiloso...
++fr:Préférences du mode &furtif...
++it:Impostazioni modalità &invisibile...
++ja:ステルスモードの設定(&S)...
++kr:스텔스 모드 설정(&S)...
++pt:Definições do modo &furtivo...
++ru:Параметры &скрытого режима...
++tw:隱身模式設定(&S)...
++:Exit SumatraPDF
++br:Sair do SumatraPDF
++cn:退出 SumatraPDF
++de:SumatraPDF beenden
++es:Salir de SumatraPDF
++fr:Quitter SumatraPDF
++it:Esci da SumatraPDF
++ja:SumatraPDF を終了
++kr:SumatraPDF 종료
++pt:Sair do SumatraPDF
++ru:Выйти из SumatraPDF
++tw:結束 SumatraPDF
++:Stealth mode needs an open document (CHM files: set ChmUI.UseFixedPageUI = true in the advanced options)
++br:O modo furtivo precisa de um documento aberto (arquivos CHM: defina ChmUI.UseFixedPageUI = true nas opções avançadas)
++cn:隐身模式需要先打开一个文档（CHM 文件：在高级选项中把 ChmUI.UseFixedPageUI 设为 true）
++de:Der Tarnmodus benötigt ein geöffnetes Dokument (CHM-Dateien: ChmUI.UseFixedPageUI = true in den erweiterten Optionen setzen)
++es:El modo sigiloso necesita un documento abierto (archivos CHM: establezca ChmUI.UseFixedPageUI = true en las opciones avanzadas)
++fr:Le mode furtif nécessite un document ouvert (fichiers CHM : définir ChmUI.UseFixedPageUI = true dans les options avancées)
++it:La modalità invisibile richiede un documento aperto (file CHM: impostare ChmUI.UseFixedPageUI = true nelle opzioni avanzate)
++ja:ステルスモードには開いている文書が必要です (CHM ファイル: 詳細設定で ChmUI.UseFixedPageUI = true に設定してください)
++kr:스텔스 모드를 사용하려면 문서를 열어야 합니다 (CHM 파일: 고급 옵션에서 ChmUI.UseFixedPageUI = true로 설정하세요)
++pt:O modo furtivo precisa de um documento aberto (ficheiros CHM: defina ChmUI.UseFixedPageUI = true nas opções avançadas)
++ru:Для скрытого режима нужен открытый документ (файлы CHM: задайте ChmUI.UseFixedPageUI = true в дополнительных параметрах)
++tw:隱身模式需要先開啟一個文件（CHM 檔案：在進階選項中把 ChmUI.UseFixedPageUI 設為 true）
++:SumatraPDF Stealth does not check for updates: an official SumatraPDF update would replace this modified version.
++br:O SumatraPDF Stealth não verifica atualizações: uma atualização oficial do SumatraPDF substituiria esta versão modificada.
++cn:SumatraPDF Stealth 不检查更新：官方 SumatraPDF 的更新会替换掉这个修改版。
++de:SumatraPDF Stealth sucht nicht nach Updates: Ein offizielles SumatraPDF-Update würde diese modifizierte Version ersetzen.
++es:SumatraPDF Stealth no busca actualizaciones: una actualización oficial de SumatraPDF reemplazaría esta versión modificada.
++fr:SumatraPDF Stealth ne recherche pas de mises à jour : une mise à jour officielle de SumatraPDF remplacerait cette version modifiée.
++it:SumatraPDF Stealth non cerca aggiornamenti: un aggiornamento ufficiale di SumatraPDF sostituirebbe questa versione modificata.
++ja:SumatraPDF Stealth は更新を確認しません: 公式の SumatraPDF の更新でこの改変版が置き換えられてしまうためです。
++kr:SumatraPDF Stealth는 업데이트를 확인하지 않습니다: 공식 SumatraPDF 업데이트가 이 수정 버전을 대체하기 때문입니다.
++pt:O SumatraPDF Stealth não procura atualizações: uma atualização oficial do SumatraPDF substituiria esta versão modificada.
++ru:SumatraPDF Stealth не проверяет обновления: официальное обновление SumatraPDF заменило бы эту изменённую версию.
++tw:SumatraPDF Stealth 不檢查更新：官方 SumatraPDF 的更新會取代這個修改版。
++:Stealth Mode Settings
++br:Configurações do Modo Furtivo
++cn:隐身模式设置
++de:Tarnmodus-Einstellungen
++es:Ajustes del modo sigiloso
++fr:Préférences du mode furtif
++it:Impostazioni modalità invisibile
++ja:ステルスモードの設定
++kr:스텔스 모드 설정
++pt:Definições do modo furtivo
++ru:Параметры скрытого режима
++tw:隱身模式設定
++:Reader window
++br:Janela do leitor
++cn:阅读器窗口
++de:Lesefenster
++es:Ventana del lector
++fr:Fenêtre du lecteur
++it:Finestra del lettore
++ja:リーダーウィンドウ
++kr:리더 창
++pt:Janela do leitor
++ru:Окно чтения
++tw:閱讀器視窗
++:Show a window frame (its title shows only SumatraPDF)
++br:Mostrar uma moldura de janela (o título mostra apenas SumatraPDF)
++cn:显示窗口外框（标题只显示 SumatraPDF）
++de:Fensterrahmen anzeigen (der Titel zeigt nur SumatraPDF)
++es:Mostrar un marco de ventana (el título solo muestra SumatraPDF)
++fr:Afficher un cadre de fenêtre (son titre n'affiche que SumatraPDF)
++it:Mostra una cornice della finestra (il titolo mostra solo SumatraPDF)
++ja:ウィンドウ枠を表示する (タイトルには SumatraPDF のみ表示)
++kr:창 테두리 표시 (제목에는 SumatraPDF만 표시)
++pt:Mostrar uma moldura de janela (o título mostra apenas SumatraPDF)
++ru:Показывать рамку окна (в заголовке только SumatraPDF)
++tw:顯示視窗外框（標題只顯示 SumatraPDF）
++:Attach to the window below the reader
++br:Anexar à janela abaixo do leitor
++cn:吸附到阅读器下方的窗口
++de:An das Fenster unter dem Leser andocken
++es:Acoplar a la ventana debajo del lector
++fr:Attacher à la fenêtre sous le lecteur
++it:Aggancia alla finestra sotto il lettore
++ja:リーダーの下にあるウィンドウに吸着する
++kr:리더 아래의 창에 붙이기
++pt:Anexar à janela abaixo do leitor
++ru:Прикреплять к окну под окном чтения
++tw:吸附到閱讀器下方的視窗
++:Keep the reader on top while it is not attached
++br:Manter o leitor no topo quando não estiver anexado
++cn:未吸附时置顶阅读器
++de:Leser im Vordergrund halten, solange er nicht angedockt ist
++es:Mantener el lector encima cuando no esté acoplado
++fr:Garder le lecteur au premier plan quand il n'est pas attaché
++it:Mantieni il lettore in primo piano quando non è agganciato
++ja:吸着していないときはリーダーを最前面に表示する
++kr:붙어 있지 않을 때 리더를 맨 위에 유지
++pt:Manter o leitor sempre visível quando não estiver anexado
++ru:Поверх других окон, когда не прикреплено
++tw:未吸附時將閱讀器置頂
++:Activate the reader when it is clicked
++br:Ativar o leitor ao clicar nele
++cn:点击阅读器时激活它
++de:Leser beim Anklicken aktivieren
++es:Activar el lector al hacer clic en él
++fr:Activer le lecteur quand on clique dessus
++it:Attiva il lettore quando viene cliccato
++ja:クリックしたときにリーダーをアクティブにする
++kr:클릭하면 리더 활성화
++pt:Ativar o leitor ao clicar nele
++ru:Активировать окно чтения при щелчке
++tw:點擊閱讀器時啟用它
++:Click-through (only without a window frame)
++br:Clique através (apenas sem moldura de janela)
++cn:鼠标穿透（仅在没有窗口外框时）
++de:Durchklicken (nur ohne Fensterrahmen)
++es:Clic a través (solo sin marco de ventana)
++fr:Clic traversant (uniquement sans cadre de fenêtre)
++it:Clic passante (solo senza cornice della finestra)
++ja:クリック透過 (ウィンドウ枠なしの場合のみ)
++kr:클릭 통과 (창 테두리가 없을 때만)
++pt:Clique através (apenas sem moldura de janela)
++ru:Сквозные щелчки (только без рамки окна)
++tw:滑鼠穿透（僅在沒有視窗外框時）
++:Hide the taskbar button
++br:Ocultar o botão da barra de tarefas
++cn:隐藏任务栏按钮
++de:Taskleistenschaltfläche ausblenden
++es:Ocultar el botón de la barra de tareas
++fr:Masquer le bouton de la barre des tâches
++it:Nascondi il pulsante nella barra delle applicazioni
++ja:タスクバーのボタンを隠す
++kr:작업 표시줄 단추 숨기기
++pt:Ocultar o botão da barra de tarefas
++ru:Скрыть кнопку на панели задач
++tw:隱藏工作列按鈕
++:Hide images
++br:Ocultar imagens
++cn:隐藏图片
++de:Bilder ausblenden
++es:Ocultar imágenes
++fr:Masquer les images
++it:Nascondi immagini
++ja:画像を隠す
++kr:이미지 숨기기
++pt:Ocultar imagens
++ru:Скрыть изображения
++tw:隱藏圖片
++:Opacity
++br:Opacidade
++cn:不透明度
++de:Deckkraft
++es:Opacidad
++fr:Opacité
++it:Opacità
++ja:不透明度
++kr:불투명도
++pt:Opacidade
++ru:Непрозрачность
++tw:不透明度
++:Text:
++br:Texto:
++cn:文字：
++de:Text:
++es:Texto:
++fr:Texte :
++it:Testo:
++ja:文字:
++kr:텍스트:
++pt:Texto:
++ru:Текст:
++tw:文字：
++:Background:
++br:Fundo:
++cn:背景：
++de:Hintergrund:
++es:Fondo:
++fr:Arrière-plan :
++it:Sfondo:
++ja:背景:
++kr:배경:
++pt:Fundo:
++ru:Фон:
++tw:背景：
++:Global shortcuts
++br:Atalhos globais
++cn:全局快捷键
++de:Globale Tastenkürzel
++es:Atajos globales
++fr:Raccourcis globaux
++it:Scorciatoie globali
++ja:グローバルショートカット
++kr:전역 단축키
++pt:Atalhos globais
++ru:Глобальные сочетания клавиш
++tw:全域快速鍵
++:Enter or leave stealth mode:
++br:Entrar ou sair do modo furtivo:
++cn:进入/退出隐身模式：
++de:Tarnmodus ein- oder ausschalten:
++es:Entrar o salir del modo sigiloso:
++fr:Entrer ou sortir du mode furtif :
++it:Entra o esci dalla modalità invisibile:
++ja:ステルスモードの切り替え:
++kr:스텔스 모드 전환:
++pt:Entrar ou sair do modo furtivo:
++ru:Включить/выключить скрытый режим:
++tw:進入/退出隱身模式：
++:Show or hide the reader:
++br:Mostrar ou ocultar o leitor:
++cn:显示/隐藏阅读器：
++de:Leser ein- oder ausblenden:
++es:Mostrar u ocultar el lector:
++fr:Afficher ou masquer le lecteur :
++it:Mostra o nascondi il lettore:
++ja:リーダーの表示/非表示:
++kr:리더 표시/숨기기:
++pt:Mostrar ou ocultar o leitor:
++ru:Показать/скрыть окно чтения:
++tw:顯示/隱藏閱讀器：
++:Click-through on or off:
++br:Ativar ou desativar o clique através:
++cn:开启/关闭鼠标穿透：
++de:Durchklicken ein- oder ausschalten:
++es:Activar o desactivar el clic a través:
++fr:Activer ou désactiver le clic traversant :
++it:Attiva o disattiva il clic passante:
++ja:クリック透過のオン/オフ:
++kr:클릭 통과 켜기/끄기:
++pt:Ativar ou desativar o clique através:
++ru:Включить/выключить сквозные щелчки:
++tw:開啟/關閉滑鼠穿透：
++:Next page:
++br:Página seguinte:
++cn:下一页：
++de:Nächste Seite:
++es:Página siguiente:
++fr:Page suivante :
++it:Pagina successiva:
++ja:次のページ:
++kr:다음 페이지:
++pt:Página seguinte:
++ru:Следующая страница:
++tw:下一頁：
++:Previous page:
++br:Página anterior:
++cn:上一页：
++de:Vorherige Seite:
++es:Página anterior:
++fr:Page précédente :
++it:Pagina precedente:
++ja:前のページ:
++kr:이전 페이지:
++pt:Página anterior:
++ru:Предыдущая страница:
++tw:上一頁：
++:Press Backspace to remove a shortcut.
++br:Pressione Backspace para remover um atalho.
++cn:按 Backspace 键可删除快捷键。
++de:Rücktaste drücken, um ein Tastenkürzel zu entfernen.
++es:Pulse Retroceso para quitar un atajo.
++fr:Appuyez sur Retour arrière pour supprimer un raccourci.
++it:Premi Backspace per rimuovere una scorciatoia.
++ja:ショートカットを削除するには Backspace キーを押します。
++kr:단축키를 지우려면 Backspace 키를 누르세요.
++pt:Prima Backspace para remover um atalho.
++ru:Нажмите Backspace, чтобы удалить сочетание клавиш.
++tw:按 Backspace 鍵可刪除快速鍵。
++:Text and page colors: Advanced Options, FixedPageUI.TextColor and FixedPageUI.BackgroundColor.
++br:Cores do texto e da página: Opções Avançadas, FixedPageUI.TextColor e FixedPageUI.BackgroundColor.
++cn:文字和页面颜色：高级选项中的 FixedPageUI.TextColor 和 FixedPageUI.BackgroundColor。
++de:Text- und Seitenfarben: Erweiterte Optionen, FixedPageUI.TextColor und FixedPageUI.BackgroundColor.
++es:Colores del texto y de la página: Opciones avanzadas, FixedPageUI.TextColor y FixedPageUI.BackgroundColor.
++fr:Couleurs du texte et de la page : Options avancées, FixedPageUI.TextColor et FixedPageUI.BackgroundColor.
++it:Colori del testo e della pagina: Opzioni avanzate, FixedPageUI.TextColor e FixedPageUI.BackgroundColor.
++ja:文字とページの色: 詳細設定の FixedPageUI.TextColor と FixedPageUI.BackgroundColor。
++kr:텍스트 및 페이지 색: 고급 옵션의 FixedPageUI.TextColor 및 FixedPageUI.BackgroundColor.
++pt:Cores do texto e da página: Opções Avançadas, FixedPageUI.TextColor e FixedPageUI.BackgroundColor.
++ru:Цвета текста и страницы: дополнительные параметры FixedPageUI.TextColor и FixedPageUI.BackgroundColor.
++tw:文字和頁面顏色：進階選項中的 FixedPageUI.TextColor 和 FixedPageUI.BackgroundColor。
++:The shortcut %s is already in use. Please choose another one.
++br:O atalho %s já está em uso. Escolha outro.
++cn:快捷键 %s 已被占用，请换一个。
++de:Das Tastenkürzel %s wird bereits verwendet. Bitte ein anderes wählen.
++es:El atajo %s ya está en uso. Elija otro.
++fr:Le raccourci %s est déjà utilisé. Veuillez en choisir un autre.
++it:La scorciatoia %s è già in uso. Scegline un'altra.
++ja:ショートカット %s は既に使用されています。別のものを選んでください。
++kr:단축키 %s는 이미 사용 중입니다. 다른 단축키를 선택하세요.
++pt:O atalho %s já está em uso. Escolha outro.
++ru:Сочетание клавиш %s уже используется. Выберите другое.
++tw:快速鍵 %s 已被佔用，請換一個。
+\ No newline at end of file
+diff --git a/vs2022/SumatraPDF-dll.vcxproj b/vs2022/SumatraPDF-dll.vcxproj
+index 9b8e915..c4b36ec 100644
+--- a/vs2022/SumatraPDF-dll.vcxproj
++++ b/vs2022/SumatraPDF-dll.vcxproj
+@@ -1119,6 +1119,7 @@
+     <ClInclude Include="..\src\StressTesting.h" />
+     <ClInclude Include="..\src\SumatraDialogs.h" />
+     <ClInclude Include="..\src\SumatraPDF.h" />
++    <ClInclude Include="..\src\Stealth.h" />
+     <ClInclude Include="..\src\SumatraProperties.h" />
+     <ClInclude Include="..\src\SvgIcons.h" />
+     <ClInclude Include="..\src\TableOfContents.h" />
+@@ -1232,6 +1233,7 @@
+     <ClCompile Include="..\src\SumatraConfig.cpp" />
+     <ClCompile Include="..\src\SumatraDialogs.cpp" />
+     <ClCompile Include="..\src\SumatraPDF.cpp" />
++    <ClCompile Include="..\src\Stealth.cpp" />
+     <ClCompile Include="..\src\SumatraProperties.cpp" />
+     <ClCompile Include="..\src\SumatraStartup.cpp" />
+     <ClCompile Include="..\src\SvgIcons.cpp" />
+diff --git a/vs2022/SumatraPDF.vcxproj b/vs2022/SumatraPDF.vcxproj
+index a2050e8..f6382d5 100644
+--- a/vs2022/SumatraPDF.vcxproj
++++ b/vs2022/SumatraPDF.vcxproj
+@@ -1071,6 +1071,7 @@
+     <ClInclude Include="..\src\StressTesting.h" />
+     <ClInclude Include="..\src\SumatraDialogs.h" />
+     <ClInclude Include="..\src\SumatraPDF.h" />
++    <ClInclude Include="..\src\Stealth.h" />
+     <ClInclude Include="..\src\SumatraProperties.h" />
+     <ClInclude Include="..\src\SvgIcons.h" />
+     <ClInclude Include="..\src\TableOfContents.h" />
+@@ -1183,6 +1184,7 @@
+     <ClCompile Include="..\src\SumatraConfig.cpp" />
+     <ClCompile Include="..\src\SumatraDialogs.cpp" />
+     <ClCompile Include="..\src\SumatraPDF.cpp" />
++    <ClCompile Include="..\src\Stealth.cpp" />
+     <ClCompile Include="..\src\SumatraProperties.cpp" />
+     <ClCompile Include="..\src\SumatraStartup.cpp" />
+     <ClCompile Include="..\src\SvgIcons.cpp" />
+diff --git a/vs2026/SumatraPDF-dll.vcxproj b/vs2026/SumatraPDF-dll.vcxproj
+index 010c954..989cdea 100644
+--- a/vs2026/SumatraPDF-dll.vcxproj
++++ b/vs2026/SumatraPDF-dll.vcxproj
+@@ -1119,6 +1119,7 @@
+     <ClInclude Include="..\src\StressTesting.h" />
+     <ClInclude Include="..\src\SumatraDialogs.h" />
+     <ClInclude Include="..\src\SumatraPDF.h" />
++    <ClInclude Include="..\src\Stealth.h" />
+     <ClInclude Include="..\src\SumatraProperties.h" />
+     <ClInclude Include="..\src\SvgIcons.h" />
+     <ClInclude Include="..\src\TableOfContents.h" />
+@@ -1232,6 +1233,7 @@
+     <ClCompile Include="..\src\SumatraConfig.cpp" />
+     <ClCompile Include="..\src\SumatraDialogs.cpp" />
+     <ClCompile Include="..\src\SumatraPDF.cpp" />
++    <ClCompile Include="..\src\Stealth.cpp" />
+     <ClCompile Include="..\src\SumatraProperties.cpp" />
+     <ClCompile Include="..\src\SumatraStartup.cpp" />
+     <ClCompile Include="..\src\SvgIcons.cpp" />
+diff --git a/vs2026/SumatraPDF.vcxproj b/vs2026/SumatraPDF.vcxproj
+index 7162ab8..60372c9 100644
+--- a/vs2026/SumatraPDF.vcxproj
++++ b/vs2026/SumatraPDF.vcxproj
+@@ -1071,6 +1071,7 @@
+     <ClInclude Include="..\src\StressTesting.h" />
+     <ClInclude Include="..\src\SumatraDialogs.h" />
+     <ClInclude Include="..\src\SumatraPDF.h" />
++    <ClInclude Include="..\src\Stealth.h" />
+     <ClInclude Include="..\src\SumatraProperties.h" />
+     <ClInclude Include="..\src\SvgIcons.h" />
+     <ClInclude Include="..\src\TableOfContents.h" />
+@@ -1183,6 +1184,7 @@
+     <ClCompile Include="..\src\SumatraConfig.cpp" />
+     <ClCompile Include="..\src\SumatraDialogs.cpp" />
+     <ClCompile Include="..\src\SumatraPDF.cpp" />
++    <ClCompile Include="..\src\Stealth.cpp" />
+     <ClCompile Include="..\src\SumatraProperties.cpp" />
+     <ClCompile Include="..\src\SumatraStartup.cpp" />
+     <ClCompile Include="..\src\SvgIcons.cpp" />
