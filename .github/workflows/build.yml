@@ -3,9 +3,10 @@ name: Build
 # Builds SumatraPDF with stealth.patch applied, runs the stealth mode end-to-end test on the
 # Windows desktop of the runner, and keeps the built SumatraPDF.exe as an artifact.
 #
-# Releasing: push a tag v<version> matching VERSION, or run this workflow from the Actions tab with
-# "release" ticked. Once the tests pass, the build becomes the GitHub release v<version>, with notes
-# from .github/release-notes/v<version>.md.
+# Releasing: change VERSION on main (a push to main publishes v<version> once, if that release does
+# not exist yet), push a tag v<version> matching VERSION, or run this workflow from the Actions tab
+# with "release" ticked. Once the tests pass, the build becomes the GitHub release v<version>, with
+# notes from .github/release-notes/v<version>.md.
 on:
   push:
     branches:
@@ -65,7 +66,10 @@ jobs:
 
   release:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release)
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && inputs.release)
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -89,6 +93,12 @@ jobs:
           if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$tag" ]; then
             echo "Tag $GITHUB_REF_NAME does not match VERSION $version" >&2
             exit 1
+          fi
+          # a push to main only publishes a version that has no release yet
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = branch ] \
+              && gh release view "$tag" > /dev/null 2>&1; then
+            echo "Release $tag already exists"
+            exit 0
           fi
           # the upstream tag without its "rel" suffix: 3.6.1rel -> 3.6.1
           upstream=$(sed -n 's/^tag=//p' UPSTREAM | tr -d ' \r' | sed 's/rel$//')

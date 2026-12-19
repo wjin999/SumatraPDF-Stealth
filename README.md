@@ -114,7 +114,7 @@ node test-stealth.cjs <SumatraPDF.exe 的路径>
 发布新版本：
 
 1. 修改 `VERSION`，在 `.github/release-notes/v<版本>.md` 写好说明。
-2. 推送标签 `v<版本>`，或在 Actions 页面运行“Build”工作流并勾选 `release`。
+2. 推送到 `main`：如果这个版本还没有 Release，测试通过后自动发布（已有的 Release 不会被覆盖）。也可以推送标签 `v<版本>`，或在 Actions 页面运行“Build”工作流并勾选 `release`，这两种方式会更新已有的同版本 Release。
 3. 测试通过后，编译好的 exe 和补丁会发布为 GitHub Release `v<版本>`。
 
 ## 补丁改动了哪些地方
