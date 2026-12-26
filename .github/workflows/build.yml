@@ -111,10 +111,10 @@ jobs:
           notes=".github/release-notes/$tag.md"
           {
             if [ -f "$notes" ]; then cat "$notes"; echo; fi
-            printf '## 下载\n\n'
-            printf -- '- `%s`：Windows x64 便携版，放在任意文件夹直接运行。\n' "${exe##*/}"
-            printf -- '- `%s`：源码，即对 SumatraPDF %s 的补丁；构建方法见仓库的 README。\n\n' "${patch##*/}" "$upstream"
-            printf 'SHA-256（exe）：`%s`\n' "$hash"
+            printf '## Download\n\n'
+            printf -- '- `%s`: the program for 64-bit Windows. It is portable; run it from any folder.\n' "${exe##*/}"
+            printf -- '- `%s`: the source, as a patch for SumatraPDF %s. The README describes how to build it.\n\n' "${patch##*/}" "$upstream"
+            printf 'SHA-256 of the exe: `%s`\n' "$hash"
           } > release/notes.md
           if gh release view "$tag" > /dev/null 2>&1; then
             gh release upload "$tag" "$exe" "$patch" --clobber
